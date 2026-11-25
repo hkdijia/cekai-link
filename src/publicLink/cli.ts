@@ -33,7 +33,7 @@ export type PublicKbCommand =
 
 export type PublicConfigCommand =
   | { readonly action: 'show' }
-  | { readonly action: 'set'; readonly reasoningEffort?: PublicLinkCodexReasoningEffort; readonly isolateMcpServers?: boolean };
+  | { readonly action: 'set'; readonly model?: string; readonly reasoningEffort?: PublicLinkCodexReasoningEffort; readonly isolateMcpServers?: boolean };
 
 export type PublicLinkCommand =
   | { readonly command: 'help' | 'version' }
@@ -56,8 +56,8 @@ const help = [
   '  cekai-link setup             配对设备并登记自己选择的工作区；中断后可重新运行',
   '  cekai-link run               前台运行 Link，保持终端打开；Ctrl+C 正常停止',
   '  cekai-link inspect [--json]  查看状态和唯一下一步；status / doctor 为同一入口',
-  '  cekai-link config show       查看本机 Codex 推理档位与全局 MCP 隔离配置',
-  '  cekai-link config set [--reasoning-effort <minimal|low|medium|high|xhigh|inherit>] [--isolate-mcp <true|false>]',
+  '  cekai-link config show       查看本机 Codex 模型、推理档位与全局 MCP 隔离配置',
+  '  cekai-link config set [--model <name|inherit>] [--reasoning-effort <minimal|low|medium|high|xhigh|inherit>] [--isolate-mcp <true|false>]',
   '  cekai-link kb set --path <dir> [--name <n>] [--scope <s>]  原地只读挂载本机 Obsidian 知识库并建立索引',
   '  cekai-link kb sync [--full]  增量或全量刷新本地知识库索引（绝不写入知识库目录）',
   '  cekai-link kb status         查看本机知识库挂载与索引统计',
@@ -111,13 +111,16 @@ function parseConfigArgs(args: readonly string[]): PublicConfigCommand {
   const action = args[0];
   if (action === 'show' && args.length === 1) return { action: 'show' };
   if (action === 'set' && args.length >= 3 && (args.length - 1) % 2 === 0) {
+    let model: string | undefined;
     let reasoningEffort: PublicLinkCodexReasoningEffort | undefined;
     let isolateMcpServers: boolean | undefined;
     for (let i = 1; i < args.length; i += 2) {
       const flag = args[i];
       const value = args[i + 1];
       if (!value) throw new Error(usage);
-      if (flag === '--reasoning-effort' && reasoningEffort === undefined && VALID_REASONING_EFFORTS.has(value as PublicLinkCodexReasoningEffort)) {
+      if (flag === '--model' && model === undefined && /^[A-Za-z0-9._:/-]{1,120}$/.test(value)) {
+        model = value;
+      } else if (flag === '--reasoning-effort' && reasoningEffort === undefined && VALID_REASONING_EFFORTS.has(value as PublicLinkCodexReasoningEffort)) {
         reasoningEffort = value as PublicLinkCodexReasoningEffort;
       } else if (flag === '--isolate-mcp' && isolateMcpServers === undefined && (value === 'true' || value === 'false')) {
         isolateMcpServers = value === 'true';
@@ -125,9 +128,10 @@ function parseConfigArgs(args: readonly string[]): PublicConfigCommand {
         throw new Error(usage);
       }
     }
-    if (reasoningEffort === undefined && isolateMcpServers === undefined) throw new Error(usage);
+    if (model === undefined && reasoningEffort === undefined && isolateMcpServers === undefined) throw new Error(usage);
     return {
       action: 'set',
+      ...(model !== undefined ? { model } : {}),
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       ...(isolateMcpServers !== undefined ? { isolateMcpServers } : {})
     };
@@ -281,6 +285,7 @@ async function runConfigCommand(cmd: PublicConfigCommand, config: ReturnType<typ
       ok: true,
       configured: Boolean(current?.codex),
       codex: {
+        model: current?.codex?.model ?? 'inherit',
         reasoningEffort: current?.codex?.reasoningEffort ?? 'low',
         isolateMcpServers: current?.codex?.isolateMcpServers ?? true
       }
@@ -288,15 +293,21 @@ async function runConfigCommand(cmd: PublicConfigCommand, config: ReturnType<typ
     return;
   }
   if (!current) throw new Error('Cekai Link is not paired; run pair or setup first');
+  const nextModel = cmd.model === 'inherit' ? undefined : (cmd.model ?? current.codex?.model);
   const nextCodex = {
-    ...(current.codex ?? {}),
-    ...(cmd.reasoningEffort !== undefined ? { reasoningEffort: cmd.reasoningEffort } : {}),
-    ...(cmd.isolateMcpServers !== undefined ? { isolateMcpServers: cmd.isolateMcpServers } : {})
+    ...(nextModel !== undefined ? { model: nextModel } : {}),
+    ...(cmd.reasoningEffort !== undefined
+      ? { reasoningEffort: cmd.reasoningEffort }
+      : current.codex?.reasoningEffort !== undefined ? { reasoningEffort: current.codex.reasoningEffort } : {}),
+    ...(cmd.isolateMcpServers !== undefined
+      ? { isolateMcpServers: cmd.isolateMcpServers }
+      : current.codex?.isolateMcpServers !== undefined ? { isolateMcpServers: current.codex.isolateMcpServers } : {})
   };
   await config.save({ ...current, codex: nextCodex });
   process.stdout.write(`${JSON.stringify({
     ok: true,
     codex: {
+      model: nextCodex.model ?? 'inherit',
       reasoningEffort: nextCodex.reasoningEffort ?? 'low',
       isolateMcpServers: nextCodex.isolateMcpServers ?? true
     },

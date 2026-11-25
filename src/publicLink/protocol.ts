@@ -33,6 +33,7 @@ export interface PublicLinkKnowledgeBaseConfig {
 export type PublicLinkCodexReasoningEffort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'inherit';
 
 export interface PublicLinkCodexConfig {
+  readonly model?: string;
   readonly reasoningEffort?: PublicLinkCodexReasoningEffort;
   readonly isolateMcpServers?: boolean;
 }
@@ -174,7 +175,13 @@ const VALID_CODEX_REASONING_EFFORTS = new Set<PublicLinkCodexReasoningEffort>(['
 
 export function parseCodexConfig(value: unknown): PublicLinkCodexConfig {
   const record = objectValue(value, 'codex');
-  assertKeys(record, ['reasoningEffort', 'isolateMcpServers'], 'codex');
+  assertKeys(record, ['model', 'reasoningEffort', 'isolateMcpServers'], 'codex');
+  let model: string | undefined;
+  if (record.model !== undefined) {
+    const raw = stringValue(record.model, 'codex.model');
+    if (raw.length > 120 || !/^[A-Za-z0-9._:/-]+$/.test(raw)) throw new Error('codex.model is invalid');
+    model = raw;
+  }
   let reasoningEffort: PublicLinkCodexReasoningEffort | undefined;
   if (record.reasoningEffort !== undefined) {
     const raw = stringValue(record.reasoningEffort, 'codex.reasoningEffort') as PublicLinkCodexReasoningEffort;
@@ -185,6 +192,7 @@ export function parseCodexConfig(value: unknown): PublicLinkCodexConfig {
     throw new Error('codex.isolateMcpServers is invalid');
   }
   return {
+    ...(model !== undefined ? { model } : {}),
     ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
     ...(record.isolateMcpServers !== undefined ? { isolateMcpServers: record.isolateMcpServers } : {})
   };

@@ -91,7 +91,8 @@ describe('public Link Codex adapter', () => {
 
       expect(readConfiguredCodexMcpServerNames(cfgPath)).toEqual(['computer-use', 'node_repl', 'custom.tool', 'cekai-kb']);
 
-      const isolated = publicCodexLaunchSpec({ kbMcpUrl: 'http://127.0.0.1:45678/mcp/tok', codexConfigPath: cfgPath });
+      const isolated = publicCodexLaunchSpec({ kbMcpUrl: 'http://127.0.0.1:45678/mcp/tok', model: 'gpt-5-mini', codexConfigPath: cfgPath });
+      expect(isolated.args).toContain('model="gpt-5-mini"');
       expect(isolated.args).toContain('model_reasoning_effort="low"');
       expect(isolated.args).toContain('mcp_servers.computer-use.enabled=false');
       expect(isolated.args).toContain('mcp_servers.node_repl.enabled=false');
@@ -99,7 +100,8 @@ describe('public Link Codex adapter', () => {
       expect(isolated.args).not.toContain('mcp_servers.cekai-kb.enabled=false');
       expect(isolated.args).toContain('mcp_servers.cekai-kb.url="http://127.0.0.1:45678/mcp/tok"');
 
-      const inherited = publicCodexLaunchSpec({ reasoningEffort: 'inherit', isolateMcpServers: false, codexConfigPath: cfgPath });
+      const inherited = publicCodexLaunchSpec({ model: 'inherit', reasoningEffort: 'inherit', isolateMcpServers: false, codexConfigPath: cfgPath });
+      expect(inherited.args.join(' ')).not.toContain('model=');
       expect(inherited.args.join(' ')).not.toContain('model_reasoning_effort');
       expect(inherited.args.join(' ')).not.toContain('.enabled=false');
     } finally {

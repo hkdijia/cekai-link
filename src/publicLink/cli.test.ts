@@ -33,10 +33,13 @@ describe('public Link CLI surface', () => {
     });
     expect(parsePublicLinkArgs(['kb', 'unset'])).toEqual({ command: 'kb', kb: { action: 'unset' } });
     expect(parsePublicLinkArgs(['config', 'show'])).toEqual({ command: 'config', configCommand: { action: 'show' } });
-    expect(parsePublicLinkArgs(['config', 'set', '--reasoning-effort', 'medium', '--isolate-mcp', 'false'])).toEqual({
-      command: 'config', configCommand: { action: 'set', reasoningEffort: 'medium', isolateMcpServers: false }
+    expect(parsePublicLinkArgs(['config', 'set', '--model', 'gpt-5-mini', '--reasoning-effort', 'medium', '--isolate-mcp', 'false'])).toEqual({
+      command: 'config', configCommand: { action: 'set', model: 'gpt-5-mini', reasoningEffort: 'medium', isolateMcpServers: false }
     });
-    for (const argv of [['config'], ['config', 'set'], ['config', 'set', '--reasoning-effort', 'turbo'], ['config', 'set', '--isolate-mcp', 'yes']]) {
+    expect(parsePublicLinkArgs(['config', 'set', '--model', 'inherit'])).toEqual({
+      command: 'config', configCommand: { action: 'set', model: 'inherit' }
+    });
+    for (const argv of [['config'], ['config', 'set'], ['config', 'set', '--model', 'bad model'], ['config', 'set', '--reasoning-effort', 'turbo'], ['config', 'set', '--isolate-mcp', 'yes']]) {
       expect(() => parsePublicLinkArgs(argv)).toThrow('Usage:');
     }
     for (const argv of [['kb'], ['kb', 'set'], ['kb', 'sync', '--unknown'], ['kb', 'search'], ['kb', 'search', '--raw']]) {

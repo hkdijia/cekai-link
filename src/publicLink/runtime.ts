@@ -49,6 +49,7 @@ export function createPublicLinkRuntime(input: {
   readonly identity?: PublicLinkRuntimeIdentity;
   readonly validateWorkspace?: typeof validatePublicLinkWorkspace;
   readonly maintenanceMs?: number;
+  readonly completionRetryDelayMs?: number;
   readonly publishStatus?: (value: PublicLinkRuntimeStatus) => Promise<void>;
 } = {}): PublicLinkRuntime {
   const configStore = input.config ?? createPublicLinkConfigStore();
@@ -70,6 +71,7 @@ export function createPublicLinkRuntime(input: {
   const leaseMs = bounded(input.leaseMs ?? 120_000, 30_000, 600_000);
   const turnTimeoutMs = bounded(input.turnTimeoutMs ?? 15 * 60_000, 30_000, 60 * 60_000);
   const maintenanceMs = bounded(input.maintenanceMs ?? Math.min(30_000, Math.floor(leaseMs / 3)), 1, Math.floor(leaseMs / 3));
+  const completionRetryDelayMs = bounded(input.completionRetryDelayMs ?? 500, 0, 10_000);
   const validateWorkspace = input.validateWorkspace ?? validatePublicLinkWorkspace;
   let state: PublicLinkRuntimeStatus['state'] = 'stopped';
   let sequence = 0;
@@ -360,7 +362,10 @@ export function createPublicLinkRuntime(input: {
       taskController.signal.throwIfAborted();
       const answerBytes = Uint8Array.from(Buffer.from(answer, 'utf8'));
       category = 'completion-failed';
-      await api.complete(config.serverUrl, config.credential, task, answerBytes);
+      await retryTransientCentralCall(
+        () => api.complete(config.serverUrl, config.credential, task, answerBytes),
+        { maxAttempts: 3, baseDelayMs: completionRetryDelayMs, signal: shutdown.signal }
+      );
       outcome = 'succeeded'; completion = 'accepted';
       state = 'running';
       return 'completed';
@@ -370,7 +375,10 @@ export function createPublicLinkRuntime(input: {
       observation.end();
       if (reason === 'lease-lost') category = 'lease-lost';
       if (reason === 'codex-maximum-duration-timeout') { category = 'codex-maximum-duration-timeout'; outcome = 'timed-out'; }
-      await api.fail(config.serverUrl, config.credential, task, reason).then(() => { completion = 'accepted'; }, () => { recoveryTask = task.taskId; });
+      await retryTransientCentralCall(
+        () => api.fail(config.serverUrl, config.credential, task, reason),
+        { maxAttempts: 3, baseDelayMs: completionRetryDelayMs, signal: shutdown.signal }
+      ).then(() => { completion = 'accepted'; }, () => { recoveryTask = task.taskId; });
       state = 'failed'; await publish();
       return 'failed';
     } finally {
@@ -483,6 +491,32 @@ function failureReason(error: unknown): PublicLinkFailureReason {
   if (/maximum duration/i.test(message)) return 'codex-maximum-duration-timeout';
   if (/completion/i.test(message)) return 'completion-failed';
   return 'runner-failed';
+}
+
+function isTransientCentralError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : '';
+  if (/canceled|aborted/i.test(message)) return false;
+  return /timed out|unreachable|invalid JSON|failed \(5\d\d\)|failed \(429\)|ECONNRESET|ETIMEDOUT|EAI_AGAIN/i.test(message);
+}
+
+async function retryTransientCentralCall<T>(
+  action: () => Promise<T>,
+  options: { readonly maxAttempts: number; readonly baseDelayMs: number; readonly signal?: AbortSignal }
+): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    attempt += 1;
+    try {
+      return await action();
+    } catch (error) {
+      if (attempt >= options.maxAttempts || options.signal?.aborted || !isTransientCentralError(error)) {
+        throw error;
+      }
+      if (options.baseDelayMs > 0) {
+        await delay(options.baseDelayMs * attempt, options.signal);
+      }
+    }
+  }
 }
 
 function digest(value: unknown): PublicLinkDigest | undefined { return typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value) ? value as PublicLinkDigest : undefined; }

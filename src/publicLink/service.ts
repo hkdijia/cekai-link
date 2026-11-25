@@ -183,8 +183,12 @@ async function installationRecord(configPath: string, input: ServiceContext): Pr
   const build = verifyPublicSourcePackage(root);
   const config = await createPublicLinkConfigStore(configPath).load();
   if (!config?.workspace) throw new Error('Complete cekai-link setup and workspace registration before installing the service');
-  const compatibilityPath = process.env.CEKAI_LINK_COMPATIBILITY_PATH?.trim() || config.compatibilityPath;
-  readPublicSourceRuntimeIdentity(root, compatibilityPath);
+  const explicitCompatibilityPath = process.env.CEKAI_LINK_COMPATIBILITY_PATH?.trim();
+  if (explicitCompatibilityPath) {
+    readPublicSourceRuntimeIdentity(root, explicitCompatibilityPath);
+  } else if (config.compatibilityPath) {
+    try { readPublicSourceRuntimeIdentity(root, config.compatibilityPath); } catch { /* fall back to protocol identity */ }
+  }
   const runtimePath = path.resolve(input.runtimePath ?? defaultPublicLinkRuntimePath());
   const home = homedir();
   const record: PublicLinkServiceRecord = {

@@ -358,4 +358,16 @@ describe('public Link read-only runtime', () => {
       summary: expect.objectContaining({ docCount: 1, activeDocCount: 1 })
     }));
   });
+
+  it('retries transient Central network failures during completion without falling into recoveryTask', async () => {
+    const complete = vi.fn()
+      .mockRejectedValueOnce(new Error('Central request timed out'))
+      .mockRejectedValueOnce(new Error('Central POST /api/worker/runtime-task-v2/complete is unreachable'))
+      .mockResolvedValueOnce(undefined);
+    const { runtime, api } = await fixture({ complete }, { completionRetryDelayMs: 0 });
+    await expect(runtime.runOnce()).resolves.toBe('completed');
+    expect(complete).toHaveBeenCalledTimes(3);
+    expect(api.fail).not.toHaveBeenCalled();
+    expect(runtime.status().currentTask).toBeUndefined();
+  });
 });
