@@ -4,15 +4,16 @@ import { readFileSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createPublicLinkApi, type PublicLinkApi } from './api.js';
-import { createPublicLinkConfigStore, defaultPublicLinkRuntimePath, replacePublicLinkFile, writePublicLinkFile, type PublicLinkConfigStore } from './config.js';
+import { createPublicLinkConfigStore, defaultPublicLinkRuntimePath, replacePublicLinkFile, storedPublicLinkCompatibilityPath, writePublicLinkFile, type PublicLinkConfigStore } from './config.js';
 import { createPublicCodexRuntime, type PublicCodexRuntime } from './codex.js';
 import { defaultPublicLinkKbIndexPath, syncKnowledgeBaseIndex } from './kbIndex.js';
 import { startPublicKbMcpHttpServer, type PublicKbMcpHandle } from './kbMcp.js';
-import { readPublicSourceRuntimeIdentity, verifyPublicSourcePackage } from './packageIdentity.js';
+import { buildProtocolRuntimeIdentity, readPublicSourceRuntimeIdentity, verifyPublicSourcePackage } from './packageIdentity.js';
 import { validatePublicLinkWorkspace } from './workspace.js';
 import { assertNoPendingUpdate } from './updateState.js';
 import {
   objectValue,
+  type PublicLinkCodexConfig,
   type PublicLinkConfig,
   type PublicLinkDigest,
   type PublicLinkFailureReason,
@@ -59,7 +60,11 @@ export function createPublicLinkRuntime(input: {
   });
   let kbMcp: PublicKbMcpHandle | undefined;
   let kbMcpConfigKey: string | undefined;
-  const codex = input.codex ?? createPublicCodexRuntime({ kbMcpUrl: () => kbMcp?.endpoint });
+  let currentCodexConfig: PublicLinkCodexConfig | undefined;
+  const codex = input.codex ?? createPublicCodexRuntime({
+    kbMcpUrl: () => kbMcp?.endpoint,
+    codexConfig: () => currentCodexConfig
+  });
   const runtimePath = path.resolve(input.runtimePath ?? defaultPublicLinkRuntimePath());
   const pollMs = bounded(input.pollMs ?? 2_000, 250, 60_000);
   const leaseMs = bounded(input.leaseMs ?? 120_000, 30_000, 600_000);
@@ -170,6 +175,7 @@ export function createPublicLinkRuntime(input: {
     const config = await configStore.load();
     if (!config) throw new Error('Cekai Link is not paired; run setup first');
     if (!config.workspace) throw new Error('Cekai Link has no registered workspace; run setup first');
+    currentCodexConfig = config.codex;
     return config;
   };
 
@@ -430,7 +436,17 @@ export async function readPublicLinkRuntimeStatus(filePath = defaultPublicLinkRu
 }
 
 export function readPublicLinkRuntimeIdentity(artifactRoot = process.env.CEKAI_LINK_ARTIFACT_ROOT, mappingPath?: string): PublicLinkRuntimeIdentity | undefined {
-  if (process.env.CEKAI_LINK_SOURCE_PACKAGE_ROOT) return readPublicSourceRuntimeIdentity(process.env.CEKAI_LINK_SOURCE_PACKAGE_ROOT, mappingPath);
+  const sourceRoot = process.env.CEKAI_LINK_SOURCE_PACKAGE_ROOT;
+  if (sourceRoot) {
+    const explicitMapping = mappingPath !== undefined ? mappingPath : process.env.CEKAI_LINK_COMPATIBILITY_PATH?.trim();
+    if (explicitMapping) return readPublicSourceRuntimeIdentity(sourceRoot, explicitMapping);
+    const storedMapping = storedPublicLinkCompatibilityPath();
+    if (storedMapping) {
+      try { return readPublicSourceRuntimeIdentity(sourceRoot, storedMapping); }
+      catch { return buildProtocolRuntimeIdentity(verifyPublicSourcePackage(sourceRoot)); }
+    }
+    return buildProtocolRuntimeIdentity(verifyPublicSourcePackage(sourceRoot));
+  }
   if (!artifactRoot) return undefined;
   try {
     const manifest = JSON.parse(readFileSync(`${artifactRoot}/artifact-manifest.json`, 'utf8')) as Record<string, unknown>;

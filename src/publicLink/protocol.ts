@@ -30,6 +30,13 @@ export interface PublicLinkKnowledgeBaseConfig {
   readonly projectScope?: string;
 }
 
+export type PublicLinkCodexReasoningEffort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'inherit';
+
+export interface PublicLinkCodexConfig {
+  readonly reasoningEffort?: PublicLinkCodexReasoningEffort;
+  readonly isolateMcpServers?: boolean;
+}
+
 export interface PublicLinkConfig {
   readonly version: 1;
   readonly serverUrl: string;
@@ -42,11 +49,14 @@ export interface PublicLinkConfig {
   readonly workspace?: PublicLinkWorkspace;
   /** Optional local read-only Obsidian knowledge base; never synced to Central. */
   readonly knowledgeBase?: PublicLinkKnowledgeBaseConfig;
+  /** Optional local Codex execution tuning; never sent to Central. */
+  readonly codex?: PublicLinkCodexConfig;
 }
 
 export interface PublicLinkRuntimeIdentity {
   readonly role: 'link';
   readonly publicPackageArtifactId?: PublicLinkDigest;
+  readonly packageVersion?: string;
   readonly releaseId: PublicLinkDigest;
   readonly sourceRevision: string;
   readonly protocolVersion: number;
@@ -143,7 +153,7 @@ export type PublicLinkFailureReason =
 
 export function parsePublicLinkConfig(value: unknown): PublicLinkConfig {
   const record = objectValue(value, 'Link configuration');
-  assertKeys(record, ['version', 'serverUrl', 'credential', 'workerId', 'deviceId', 'deviceName', 'workspace', 'compatibilityPath', 'knowledgeBase'], 'Link configuration');
+  assertKeys(record, ['version', 'serverUrl', 'credential', 'workerId', 'deviceId', 'deviceName', 'workspace', 'compatibilityPath', 'knowledgeBase', 'codex'], 'Link configuration');
   if (record.version !== 1) throw new Error('Link configuration version is unsupported');
   const base: PublicLinkConfig = {
     version: 1 as const,
@@ -154,9 +164,30 @@ export function parsePublicLinkConfig(value: unknown): PublicLinkConfig {
     deviceName: stringValue(record.deviceName, 'deviceName'),
     ...(record.compatibilityPath === undefined ? {} : { compatibilityPath: absoluteLocalPath(record.compatibilityPath, 'compatibilityPath') }),
     ...(record.workspace === undefined ? {} : { workspace: parseWorkspace(record.workspace) }),
-    ...(record.knowledgeBase === undefined ? {} : { knowledgeBase: parseKnowledgeBase(record.knowledgeBase) })
+    ...(record.knowledgeBase === undefined ? {} : { knowledgeBase: parseKnowledgeBase(record.knowledgeBase) }),
+    ...(record.codex === undefined ? {} : { codex: parseCodexConfig(record.codex) })
   };
   return base;
+}
+
+const VALID_CODEX_REASONING_EFFORTS = new Set<PublicLinkCodexReasoningEffort>(['minimal', 'low', 'medium', 'high', 'xhigh', 'inherit']);
+
+export function parseCodexConfig(value: unknown): PublicLinkCodexConfig {
+  const record = objectValue(value, 'codex');
+  assertKeys(record, ['reasoningEffort', 'isolateMcpServers'], 'codex');
+  let reasoningEffort: PublicLinkCodexReasoningEffort | undefined;
+  if (record.reasoningEffort !== undefined) {
+    const raw = stringValue(record.reasoningEffort, 'codex.reasoningEffort') as PublicLinkCodexReasoningEffort;
+    if (!VALID_CODEX_REASONING_EFFORTS.has(raw)) throw new Error('codex.reasoningEffort is invalid');
+    reasoningEffort = raw;
+  }
+  if (record.isolateMcpServers !== undefined && typeof record.isolateMcpServers !== 'boolean') {
+    throw new Error('codex.isolateMcpServers is invalid');
+  }
+  return {
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+    ...(record.isolateMcpServers !== undefined ? { isolateMcpServers: record.isolateMcpServers } : {})
+  };
 }
 
 function absoluteLocalPath(value: unknown, label: string): string {

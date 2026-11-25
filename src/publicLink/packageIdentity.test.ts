@@ -77,16 +77,12 @@ describe('independent public source identity', () => {
     expect(() => verifyPublicSourcePackage(root, { allowPreviousInventory: true })).toThrow('unreviewed runtime files');
   });
 
-  it('prioritizes mapping then missing Codex before pairing on a clean installation', async () => {
-    const { root, scratch, mapping } = await fixture();
+  it('starts cleanly without a compatibility mapping file and checks Codex before pairing', async () => {
+    const { root, scratch } = await fixture();
     vi.stubEnv('CEKAI_LINK_SOURCE_PACKAGE_ROOT', root);
     vi.stubEnv('CEKAI_LINK_COMPATIBILITY_PATH', '');
     const configPath = path.join(scratch, 'config.json');
     const read = () => readPublicLinkSnapshot({ configPath, runtimePath: path.join(scratch, 'runtime.json'), codexInstallation: () => 'missing' });
-    expect((await read()).nextAction.code).toBe('configure-compatibility');
-    const mappingPath = path.join(scratch, 'compatibility.json');
-    await writeFile(mappingPath, JSON.stringify(mapping));
-    vi.stubEnv('CEKAI_LINK_COMPATIBILITY_PATH', mappingPath);
     expect((await read()).nextAction.code).toBe('install-codex');
     const readyToPair = await readPublicLinkSnapshot({ configPath, runtimePath: path.join(scratch, 'runtime.json'), codexInstallation: () => 'found' });
     expect(readyToPair.nextAction.code).toBe('pair-device');
@@ -129,10 +125,16 @@ describe('independent public source identity', () => {
     expect(snapshot.runtime.lastFailure).toBe('runtime-failed');
     for (const forbidden of [scratch, 'secret-fixture', 'provider-unknown', 'task-private', 'lastError']) expect(JSON.stringify(snapshot)).not.toContain(forbidden);
   });
-  it('verifies only source/build identity without a private release manifest', async () => {
+  it('derives protocol runtime identity directly from verified source/build without a mapping file', async () => {
     const { root, packageArtifactId } = await fixture();
     expect(verifyPublicSourcePackage(root)).toMatchObject({ publicSourceRevision: 'a'.repeat(40), packageArtifactId });
-    expect(() => readPublicSourceRuntimeIdentity(root, '')).toThrow('mapping is required');
+    expect(readPublicSourceRuntimeIdentity(root, '')).toMatchObject({
+      role: 'link',
+      publicPackageArtifactId: packageArtifactId,
+      packageVersion: '0.1.0',
+      protocolVersion: 1,
+      sourceRevision: 'a'.repeat(40)
+    });
   });
 
   it('maps Central wire compatibility without pretending Central SHA is public source SHA', async () => {

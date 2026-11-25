@@ -12,7 +12,7 @@ import {
 import { runPublicKbMcpStdioServer } from './kbMcp.js';
 import { createPublicLinkRuntime, readPublicLinkRuntimeIdentity } from './runtime.js';
 import { askPublicLinkQuestion, runPublicLinkSetup } from './setup.js';
-import { assertIdentifier, httpsServerUrl } from './protocol.js';
+import { assertIdentifier, httpsServerUrl, type PublicLinkCodexReasoningEffort } from './protocol.js';
 import { validatePublicLinkWorkspace } from './workspace.js';
 import { verifyPublicSourcePackage } from './packageIdentity.js';
 import { operatePublicLinkService, runPublicLinkServiceHost, type PublicLinkServiceAction } from './service.js';
@@ -31,6 +31,10 @@ export type PublicKbCommand =
   | { readonly action: 'mcp'; readonly directory?: string }
   | { readonly action: 'unset' };
 
+export type PublicConfigCommand =
+  | { readonly action: 'show' }
+  | { readonly action: 'set'; readonly reasoningEffort?: PublicLinkCodexReasoningEffort; readonly isolateMcpServers?: boolean };
+
 export type PublicLinkCommand =
   | { readonly command: 'help' | 'version' }
   | { readonly command: 'inspect'; readonly json: boolean }
@@ -38,19 +42,22 @@ export type PublicLinkCommand =
   | { readonly command: 'pair'; readonly stdinCode: boolean; readonly serverUrl: string }
   | { readonly command: 'workspace-add'; readonly directory: string }
   | { readonly command: 'kb'; readonly kb: PublicKbCommand }
+  | { readonly command: 'config'; readonly configCommand: PublicConfigCommand }
   | { readonly command: 'service'; readonly action: PublicLinkServiceAction }
   | { readonly command: 'service-install-disabled' }
   | { readonly command: 'update'; readonly update: PublicUpdateCommand }
   | { readonly command: 'service-host'; readonly configPath: string }
   | { readonly command: 'run' };
 
-const usage = 'Usage: cekai-link setup | run | inspect [--json] | kb <set|sync|status|search|unset|mcp> | service <install|start|status|stop|uninstall> | --help | --version\n运行 cekai-link --help 查看全部命令和首次接入步骤。';
+const usage = 'Usage: cekai-link setup | run | inspect [--json] | config <show|set> | kb <set|sync|status|search|unset|mcp> | service <install|start|status|stop|uninstall> | --help | --version\n运行 cekai-link --help 查看全部命令和首次接入步骤。';
 const help = [
   'Cekai Link — 本机工作区只读问答', '',
   '常用命令：',
   '  cekai-link setup             配对设备并登记自己选择的工作区；中断后可重新运行',
   '  cekai-link run               前台运行 Link，保持终端打开；Ctrl+C 正常停止',
   '  cekai-link inspect [--json]  查看状态和唯一下一步；status / doctor 为同一入口',
+  '  cekai-link config show       查看本机 Codex 推理档位与全局 MCP 隔离配置',
+  '  cekai-link config set [--reasoning-effort <minimal|low|medium|high|xhigh|inherit>] [--isolate-mcp <true|false>]',
   '  cekai-link kb set --path <dir> [--name <n>] [--scope <s>]  原地只读挂载本机 Obsidian 知识库并建立索引',
   '  cekai-link kb sync [--full]  增量或全量刷新本地知识库索引（绝不写入知识库目录）',
   '  cekai-link kb status         查看本机知识库挂载与索引统计',
@@ -81,6 +88,7 @@ export function parsePublicLinkArgs(argv: readonly string[]): PublicLinkCommand 
   if (argv[0] === 'setup' && argv.length === 1) return { command: 'setup' };
   if (argv[0] === 'run' && argv.length === 1) return { command: 'run' };
   if (argv[0] === 'kb') return { command: 'kb', kb: parseKbArgs(argv.slice(1)) };
+  if (argv[0] === 'config') return { command: 'config', configCommand: parseConfigArgs(argv.slice(1)) };
   if (argv[0] === 'service' && argv[1] === 'install' && argv[2] === '--disabled' && argv.length === 3) return { command: 'service-install-disabled' };
   if (argv[0] === 'update' && (argv.length === 2 || argv.length === 3 && argv[2] === '--yes')) {
     const target = argv[1]!;
@@ -94,6 +102,36 @@ export function parsePublicLinkArgs(argv: readonly string[]): PublicLinkCommand 
     return { command: 'pair', stdinCode: argv.length === 4, serverUrl: httpsServerUrl(argv[2]) };
   }
   if (argv[0] === 'workspace' && argv[1] === 'add' && argv.length === 4 && argv[2] === '--path') return { command: 'workspace-add', directory: argv[3] };
+  throw new Error(usage);
+}
+
+const VALID_REASONING_EFFORTS = new Set<PublicLinkCodexReasoningEffort>(['minimal', 'low', 'medium', 'high', 'xhigh', 'inherit']);
+
+function parseConfigArgs(args: readonly string[]): PublicConfigCommand {
+  const action = args[0];
+  if (action === 'show' && args.length === 1) return { action: 'show' };
+  if (action === 'set' && args.length >= 3 && (args.length - 1) % 2 === 0) {
+    let reasoningEffort: PublicLinkCodexReasoningEffort | undefined;
+    let isolateMcpServers: boolean | undefined;
+    for (let i = 1; i < args.length; i += 2) {
+      const flag = args[i];
+      const value = args[i + 1];
+      if (!value) throw new Error(usage);
+      if (flag === '--reasoning-effort' && reasoningEffort === undefined && VALID_REASONING_EFFORTS.has(value as PublicLinkCodexReasoningEffort)) {
+        reasoningEffort = value as PublicLinkCodexReasoningEffort;
+      } else if (flag === '--isolate-mcp' && isolateMcpServers === undefined && (value === 'true' || value === 'false')) {
+        isolateMcpServers = value === 'true';
+      } else {
+        throw new Error(usage);
+      }
+    }
+    if (reasoningEffort === undefined && isolateMcpServers === undefined) throw new Error(usage);
+    return {
+      action: 'set',
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+      ...(isolateMcpServers !== undefined ? { isolateMcpServers } : {})
+    };
+  }
   throw new Error(usage);
 }
 
@@ -195,6 +233,10 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     await runKbCommand(command.kb, config);
     return;
   }
+  if (command.command === 'config') {
+    await runConfigCommand(command.configCommand, config);
+    return;
+  }
   const identity = readPublicLinkRuntimeIdentity();
   await assertNoPendingUpdate(config.filePath);
   if (command.command === 'pair') {
@@ -202,7 +244,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     const code = command.stdinCode ? await readPairingCodeFromStdin() : await askPublicLinkQuestion('设备配对码（输入不回显）：', true);
     const paired = await createPublicLinkApi().pair(command.serverUrl, assertIdentifier(code?.trim(), 'pairing code'), existing?.deviceName ?? 'Cekai Link device', identity);
     const compatibilityPath = process.env.CEKAI_LINK_COMPATIBILITY_PATH?.trim() || existing?.compatibilityPath;
-    await config.save({ version: 1, serverUrl: command.serverUrl, credential: paired.credential, workerId: paired.workerId, deviceId: paired.deviceId, deviceName: existing?.deviceName ?? 'Cekai Link device', ...(existing?.workspace ? { workspace: existing.workspace } : {}), ...(existing?.knowledgeBase ? { knowledgeBase: existing.knowledgeBase } : {}), ...(compatibilityPath ? { compatibilityPath } : {}) });
+    await config.save({ version: 1, serverUrl: command.serverUrl, credential: paired.credential, workerId: paired.workerId, deviceId: paired.deviceId, deviceName: existing?.deviceName ?? 'Cekai Link device', ...(existing?.workspace ? { workspace: existing.workspace } : {}), ...(existing?.knowledgeBase ? { knowledgeBase: existing.knowledgeBase } : {}), ...(existing?.codex ? { codex: existing.codex } : {}), ...(compatibilityPath ? { compatibilityPath } : {}) });
     process.stdout.write(JSON.stringify({ ok: true, paired: true, workerId: paired.workerId, deviceId: paired.deviceId }) + '\n');
     return;
   }
@@ -230,6 +272,36 @@ async function readPairingCodeFromStdin(): Promise<string> {
     if (input.length > 258) throw new Error('Pairing code input is invalid');
   }
   return assertIdentifier(input.replace(/\r?\n$/, ''), 'pairing code');
+}
+
+async function runConfigCommand(cmd: PublicConfigCommand, config: ReturnType<typeof createPublicLinkConfigStore>): Promise<void> {
+  const current = await config.load();
+  if (cmd.action === 'show') {
+    process.stdout.write(`${JSON.stringify({
+      ok: true,
+      configured: Boolean(current?.codex),
+      codex: {
+        reasoningEffort: current?.codex?.reasoningEffort ?? 'low',
+        isolateMcpServers: current?.codex?.isolateMcpServers ?? true
+      }
+    })}\n`);
+    return;
+  }
+  if (!current) throw new Error('Cekai Link is not paired; run pair or setup first');
+  const nextCodex = {
+    ...(current.codex ?? {}),
+    ...(cmd.reasoningEffort !== undefined ? { reasoningEffort: cmd.reasoningEffort } : {}),
+    ...(cmd.isolateMcpServers !== undefined ? { isolateMcpServers: cmd.isolateMcpServers } : {})
+  };
+  await config.save({ ...current, codex: nextCodex });
+  process.stdout.write(`${JSON.stringify({
+    ok: true,
+    codex: {
+      reasoningEffort: nextCodex.reasoningEffort ?? 'low',
+      isolateMcpServers: nextCodex.isolateMcpServers ?? true
+    },
+    note: 'Restart cekai-link service (service stop && service start) to apply new Codex settings.'
+  })}\n`);
 }
 
 async function runKbCommand(kb: PublicKbCommand, config: ReturnType<typeof createPublicLinkConfigStore>): Promise<void> {

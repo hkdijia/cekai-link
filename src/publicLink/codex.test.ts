@@ -1,5 +1,8 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { createPublicCodexConnection, createPublicCodexRuntime, publicCodexLaunchSpec, publicDeveloperInstructions, readPublicCodexInstallation, type PublicCodexConnection } from './codex.js';
+import { createPublicCodexConnection, createPublicCodexRuntime, publicCodexLaunchSpec, publicDeveloperInstructions, readConfiguredCodexMcpServerNames, readPublicCodexInstallation, type PublicCodexConnection } from './codex.js';
 
 function connectionFixture(options: { deferTurnStart?: boolean; emitBeforeTurnStartResponse?: boolean } = {}) {
   const calls: Array<{ method: string; params: any }> = [];
@@ -54,15 +57,54 @@ describe('public Link Codex adapter', () => {
   });
 
   it('adds loopback cekai-kb MCP launch overrides and KB guidance only when configured', () => {
-    const plain = publicCodexLaunchSpec();
+    const plain = publicCodexLaunchSpec({ codexConfigPath: '/nonexistent/codex-config.toml' });
     expect(plain.args.join(' ')).not.toContain('cekai-kb');
-    const withKb = publicCodexLaunchSpec({ kbMcpUrl: 'http://127.0.0.1:45678/mcp/token123' });
+    expect(plain.args).toContain('model_reasoning_effort="low"');
+    const withKb = publicCodexLaunchSpec({ kbMcpUrl: 'http://127.0.0.1:45678/mcp/token123', codexConfigPath: '/nonexistent/codex-config.toml' });
     expect(withKb.args).toContain('mcp_servers.cekai-kb.url="http://127.0.0.1:45678/mcp/token123"');
     expect(withKb.args).toContain('mcp_servers.cekai-kb.required=false');
     const instructions = publicDeveloperInstructions({ name: 'cekai-doc', projectName: '策凯平台', entryDocPath: '10-项目/策凯平台/项目入口.md' });
     expect(instructions).toContain('cekai-kb');
     expect(instructions).toContain('策凯平台');
     expect(instructions).toContain('90-原始资料/');
+  });
+
+  it('disables configured non-cekai-kb global MCP servers and supports reasoning effort overrides', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'cekai-codex-cfg-'));
+    const cfgPath = path.join(dir, 'config.toml');
+    try {
+      await writeFile(cfgPath, [
+        'model = "gpt-6.1-sol"',
+        'model_reasoning_effort = "xhigh"',
+        '[mcp_servers]',
+        '[mcp_servers.computer-use]',
+        'command = "demo"',
+        '[mcp_servers.node_repl]',
+        'command = "demo"',
+        '[mcp_servers.node_repl.env]',
+        'SECRET = "do-not-read"',
+        '[mcp_servers."custom.tool"]',
+        'command = "demo"',
+        '[mcp_servers.cekai-kb]',
+        'url = "http://127.0.0.1:1/mcp"'
+      ].join('\n'), 'utf8');
+
+      expect(readConfiguredCodexMcpServerNames(cfgPath)).toEqual(['computer-use', 'node_repl', 'custom.tool', 'cekai-kb']);
+
+      const isolated = publicCodexLaunchSpec({ kbMcpUrl: 'http://127.0.0.1:45678/mcp/tok', codexConfigPath: cfgPath });
+      expect(isolated.args).toContain('model_reasoning_effort="low"');
+      expect(isolated.args).toContain('mcp_servers.computer-use.enabled=false');
+      expect(isolated.args).toContain('mcp_servers.node_repl.enabled=false');
+      expect(isolated.args).toContain('mcp_servers."custom.tool".enabled=false');
+      expect(isolated.args).not.toContain('mcp_servers.cekai-kb.enabled=false');
+      expect(isolated.args).toContain('mcp_servers.cekai-kb.url="http://127.0.0.1:45678/mcp/tok"');
+
+      const inherited = publicCodexLaunchSpec({ reasoningEffort: 'inherit', isolateMcpServers: false, codexConfigPath: cfgPath });
+      expect(inherited.args.join(' ')).not.toContain('model_reasoning_effort');
+      expect(inherited.args.join(' ')).not.toContain('.enabled=false');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it('reuses one Codex thread per registered workspace but starts a new turn', async () => {

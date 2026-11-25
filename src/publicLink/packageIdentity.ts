@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { storedPublicLinkCompatibilityPath } from './config.js';
-import { digestValue, objectValue, type PublicLinkDigest, type PublicLinkRuntimeIdentity } from './protocol.js';
+import { PUBLIC_LINK_PROTOCOL_VERSION, digestValue, objectValue, type PublicLinkDigest, type PublicLinkRuntimeIdentity } from './protocol.js';
 
 export const SOURCE_PACKAGE_FILES = [
   'README.md', 'bin/cekai-link-source.cjs', 'package.json',
@@ -107,9 +107,32 @@ export function parsePublicLinkCompatibility(value: unknown, packageArtifactId: 
   };
 }
 
-export function readPublicSourceRuntimeIdentity(packageRoot: string, mappingPath = process.env.CEKAI_LINK_COMPATIBILITY_PATH?.trim() || storedPublicLinkCompatibilityPath()): PublicLinkRuntimeIdentity {
+/** Protocol-level runtime identity built directly from the verified local package (no Central approval file required). */
+export function buildProtocolRuntimeIdentity(build: PublicSourceBuildIdentity): PublicLinkRuntimeIdentity {
+  return {
+    role: 'link',
+    publicPackageArtifactId: build.packageArtifactId,
+    packageVersion: build.packageVersion,
+    releaseId: build.packageArtifactId,
+    sourceRevision: build.publicSourceRevision,
+    protocolVersion: PUBLIC_LINK_PROTOCOL_VERSION,
+    contractDigest: build.sourceDigest,
+    roleDigest: build.treeDigest,
+    componentDigests: {
+      mcp: build.sourceDigest,
+      schemas: build.sourceDigest,
+      skills: build.sourceDigest
+    }
+  };
+}
+
+export function readPublicSourceRuntimeIdentity(
+  packageRoot: string,
+  mappingPath = process.env.CEKAI_LINK_COMPATIBILITY_PATH?.trim() || storedPublicLinkCompatibilityPath()
+): PublicLinkRuntimeIdentity {
   const build = verifyPublicSourcePackage(packageRoot);
-  if (!mappingPath || !path.isAbsolute(mappingPath)) throw new Error('Central compatibility mapping is required; run cekai-link setup to obtain it or select an owner-provided file');
+  if (!mappingPath) return buildProtocolRuntimeIdentity(build);
+  if (!path.isAbsolute(mappingPath)) throw new Error('Central compatibility mapping path must be absolute');
   const relative = path.relative(packageRoot, mappingPath);
   if (relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative))) {
     throw new Error('Central compatibility mapping must remain outside the public package');
@@ -122,8 +145,11 @@ export function readPublicSourceRuntimeIdentity(packageRoot: string, mappingPath
   if (canonicalRelative === '' || (!canonicalRelative.startsWith(`..${path.sep}`) && canonicalRelative !== '..' && !path.isAbsolute(canonicalRelative))) {
     throw new Error('Central compatibility mapping must remain outside the public package');
   }
-  try { return parsePublicLinkCompatibility(readJson(mappingPath), build.packageArtifactId); }
-  catch { throw new Error('Central compatibility mapping is invalid or does not match this public package; ask the deployment owner for the matching file'); }
+  try {
+    return { ...parsePublicLinkCompatibility(readJson(mappingPath), build.packageArtifactId), packageVersion: build.packageVersion };
+  } catch {
+    throw new Error('Central compatibility mapping is invalid or does not match this public package; ask the deployment owner for the matching file');
+  }
 }
 
 function readJson(file: string): unknown { regularFile(file); return JSON.parse(readFileSync(file, 'utf8')); }

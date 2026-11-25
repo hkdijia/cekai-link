@@ -32,6 +32,13 @@ describe('public Link CLI surface', () => {
       command: 'kb', kb: { action: 'mcp', directory: '/tmp/cekai-doc' }
     });
     expect(parsePublicLinkArgs(['kb', 'unset'])).toEqual({ command: 'kb', kb: { action: 'unset' } });
+    expect(parsePublicLinkArgs(['config', 'show'])).toEqual({ command: 'config', configCommand: { action: 'show' } });
+    expect(parsePublicLinkArgs(['config', 'set', '--reasoning-effort', 'medium', '--isolate-mcp', 'false'])).toEqual({
+      command: 'config', configCommand: { action: 'set', reasoningEffort: 'medium', isolateMcpServers: false }
+    });
+    for (const argv of [['config'], ['config', 'set'], ['config', 'set', '--reasoning-effort', 'turbo'], ['config', 'set', '--isolate-mcp', 'yes']]) {
+      expect(() => parsePublicLinkArgs(argv)).toThrow('Usage:');
+    }
     for (const argv of [['kb'], ['kb', 'set'], ['kb', 'sync', '--unknown'], ['kb', 'search'], ['kb', 'search', '--raw']]) {
       expect(() => parsePublicLinkArgs(argv)).toThrow('Usage:');
     }

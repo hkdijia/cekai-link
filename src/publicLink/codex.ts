@@ -1,8 +1,13 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { accessSync, constants, existsSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
+import os from 'node:os';
 import { createInterface } from 'node:readline';
 import path from 'node:path';
-import { PUBLIC_LINK_PROFILE } from './protocol.js';
+import { PUBLIC_LINK_PROFILE, type PublicLinkCodexConfig, type PublicLinkCodexReasoningEffort } from './protocol.js';
+
+export type PublicCodexReasoningEffort = PublicLinkCodexReasoningEffort;
+const VALID_REASONING_EFFORTS = new Set<PublicCodexReasoningEffort>(['minimal', 'low', 'medium', 'high', 'xhigh', 'inherit']);
+const DEFAULT_LINK_REASONING_EFFORT: PublicCodexReasoningEffort = 'low';
 
 export type PublicCodexLifecycle = 'runtime-ready' | 'thread-started' | 'turn-started' | 'activity' | 'agent-output' | 'final-output' | 'turn-completed' | 'turn-failed' | 'runtime-failed';
 
@@ -37,9 +42,17 @@ export interface PublicCodexRuntime {
 export function createPublicCodexRuntime(options: {
   readonly connect?: () => Promise<PublicCodexConnection>;
   readonly kbMcpUrl?: () => string | undefined;
+  readonly codexConfig?: () => PublicLinkCodexConfig | undefined;
   readonly startupTimeoutMs?: number;
 } = {}): PublicCodexRuntime {
-  const connect = options.connect ?? (() => createPublicCodexConnection(publicCodexLaunchSpec({ kbMcpUrl: options.kbMcpUrl?.() })));
+  const connect = options.connect ?? (() => {
+    const cfg = options.codexConfig?.();
+    return createPublicCodexConnection(publicCodexLaunchSpec({
+      kbMcpUrl: options.kbMcpUrl?.(),
+      ...(cfg?.reasoningEffort ? { reasoningEffort: cfg.reasoningEffort } : {}),
+      ...(cfg?.isolateMcpServers !== undefined ? { isolateMcpServers: cfg.isolateMcpServers } : {})
+    }));
+  });
   const startupTimeoutMs = options.startupTimeoutMs ?? 30_000;
   const threads = new Map<string, string>();
   let connection: PublicCodexConnection | undefined;
@@ -134,12 +147,83 @@ export interface PublicCodexConnection {
   close(): Promise<void>;
 }
 
-export function publicCodexLaunchSpec(options: { readonly kbMcpUrl?: string } = {}): { readonly executable: string; readonly args: readonly string[] } {
+export function publicCodexLaunchSpec(options: {
+  readonly kbMcpUrl?: string;
+  readonly reasoningEffort?: PublicCodexReasoningEffort;
+  readonly isolateMcpServers?: boolean;
+  readonly codexConfigPath?: string;
+} = {}): { readonly executable: string; readonly args: readonly string[] } {
   const command = resolvePublicCodexCommand();
+  const effort = resolvePublicCodexReasoningEffort(options.reasoningEffort);
+  const effortArgs = effort !== 'inherit' ? ['-c', `model_reasoning_effort=${JSON.stringify(effort)}`] : [];
+  const isolateMcp = options.isolateMcpServers ?? (process.env.CEKAI_LINK_CODEX_ISOLATE_MCP?.trim().toLowerCase() !== 'false');
+  const disabledMcpArgs = isolateMcp
+    ? readConfiguredCodexMcpServerNames(options.codexConfigPath)
+      .filter((name) => name !== 'cekai-kb')
+      .flatMap((name) => ['-c', `mcp_servers.${formatTomlKeySegment(name)}.enabled=false`])
+    : [];
   const mcpArgs = options.kbMcpUrl
     ? ['-c', `mcp_servers.cekai-kb.url=${JSON.stringify(options.kbMcpUrl)}`, '-c', 'mcp_servers.cekai-kb.required=false']
     : [];
-  return { executable: command.executable, args: [...command.prefixArgs, '-c', 'approval_policy="never"', ...mcpArgs, 'app-server', '--stdio'] };
+  return {
+    executable: command.executable,
+    args: [...command.prefixArgs, '-c', 'approval_policy="never"', ...effortArgs, ...disabledMcpArgs, ...mcpArgs, 'app-server', '--stdio']
+  };
+}
+
+function resolvePublicCodexReasoningEffort(explicit?: PublicCodexReasoningEffort): PublicCodexReasoningEffort {
+  if (explicit && VALID_REASONING_EFFORTS.has(explicit)) return explicit;
+  const fromEnv = process.env.CEKAI_LINK_CODEX_REASONING_EFFORT?.trim().toLowerCase() as PublicCodexReasoningEffort | undefined;
+  if (fromEnv && VALID_REASONING_EFFORTS.has(fromEnv)) return fromEnv;
+  return DEFAULT_LINK_REASONING_EFFORT;
+}
+
+/**
+ * Reads only top-level `[mcp_servers.<name>]` table names from Codex config.toml
+ * so Link can disable unrelated global MCP servers (e.g. computer-use, node_repl)
+ * without reading values/secrets or crashing on hosts where those servers are absent.
+ */
+export function readConfiguredCodexMcpServerNames(codexConfigPath?: string): readonly string[] {
+  const filePath = codexConfigPath ?? path.join(process.env.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex'), 'config.toml');
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, 'utf8');
+  } catch {
+    return [];
+  }
+  const names = new Set<string>();
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('[') || trimmed.startsWith('[[')) continue;
+    const end = trimmed.indexOf(']');
+    if (end <= 1) continue;
+    const header = trimmed.slice(1, end).trim();
+    if (!header.startsWith('mcp_servers.')) continue;
+    const rest = header.slice('mcp_servers.'.length).trim();
+    const parsed = parseSingleTomlSegment(rest);
+    if (parsed) names.add(parsed);
+  }
+  return [...names];
+}
+
+function parseSingleTomlSegment(value: string): string | undefined {
+  if (!value) return undefined;
+  if (value.startsWith('"')) {
+    const closing = value.indexOf('"', 1);
+    if (closing <= 1 || value.slice(closing + 1).trim() !== '') return undefined;
+    return value.slice(1, closing);
+  }
+  if (value.startsWith('\'')) {
+    const closing = value.indexOf('\'', 1);
+    if (closing <= 1 || value.slice(closing + 1).trim() !== '') return undefined;
+    return value.slice(1, closing);
+  }
+  if (/^[A-Za-z0-9_-]+$/.test(value)) return value;
+  return undefined;
+}
+
+function formatTomlKeySegment(name: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(name) ? name : JSON.stringify(name);
 }
 
 /** Locates the exact launch command without starting Codex or inspecting auth/config. */
