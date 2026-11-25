@@ -19,6 +19,22 @@ describe('public Link CLI surface', () => {
     expect(parsePublicLinkArgs(['update', 'rollback', '--yes'])).toEqual({ command: 'update', update: { action: 'rollback', yes: true } });
     expect(parsePublicLinkArgs(['update', 'resume'])).toEqual({ command: 'update', update: { action: 'resume', yes: false } });
     expect(parsePublicLinkArgs(['service', 'install', '--disabled'])).toEqual({ command: 'service-install-disabled' });
+    expect(parsePublicLinkArgs(['kb', 'set', '--path', '/tmp/cekai-doc', '--name', 'cekai-doc', '--scope', 'cekai-platform'])).toEqual({
+      command: 'kb', kb: { action: 'set', directory: '/tmp/cekai-doc', name: 'cekai-doc', projectScope: 'cekai-platform' }
+    });
+    expect(parsePublicLinkArgs(['kb', 'sync'])).toEqual({ command: 'kb', kb: { action: 'sync', full: false } });
+    expect(parsePublicLinkArgs(['kb', 'sync', '--full'])).toEqual({ command: 'kb', kb: { action: 'sync', full: true } });
+    expect(parsePublicLinkArgs(['kb', 'status'])).toEqual({ command: 'kb', kb: { action: 'status' } });
+    expect(parsePublicLinkArgs(['kb', 'search', '定价策略', '--scope', 'shop', '--raw', '--limit', '5'])).toEqual({
+      command: 'kb', kb: { action: 'search', query: '定价策略', scope: 'shop', includeRaw: true, limit: 5 }
+    });
+    expect(parsePublicLinkArgs(['kb', 'mcp', '--path', '/tmp/cekai-doc'])).toEqual({
+      command: 'kb', kb: { action: 'mcp', directory: '/tmp/cekai-doc' }
+    });
+    expect(parsePublicLinkArgs(['kb', 'unset'])).toEqual({ command: 'kb', kb: { action: 'unset' } });
+    for (const argv of [['kb'], ['kb', 'set'], ['kb', 'sync', '--unknown'], ['kb', 'search'], ['kb', 'search', '--raw']]) {
+      expect(() => parsePublicLinkArgs(argv)).toThrow('Usage:');
+    }
     for (const argv of [['update', 'latest'], ['update', '^1.0.0'], ['update', '1.0.1', '--yes', '--yes'], ['update', 'status', '--yes']]) expect(() => parsePublicLinkArgs(argv)).toThrow('Usage:');
     for (const argv of [['service'], ['service', 'update'], ['service', 'install', '--force'], ['service', 'status', '--json', '--json']]) {
       expect(() => parsePublicLinkArgs(argv)).toThrow('Usage:');

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createPublicCodexConnection, createPublicCodexRuntime, readPublicCodexInstallation, type PublicCodexConnection } from './codex.js';
+import { createPublicCodexConnection, createPublicCodexRuntime, publicCodexLaunchSpec, publicDeveloperInstructions, readPublicCodexInstallation, type PublicCodexConnection } from './codex.js';
 
 function connectionFixture(options: { deferTurnStart?: boolean; emitBeforeTurnStartResponse?: boolean } = {}) {
   const calls: Array<{ method: string; params: any }> = [];
@@ -51,6 +51,18 @@ describe('public Link Codex adapter', () => {
     expect(thread).toMatchObject({ cwd: '/workspace', sandbox: 'read-only', approvalPolicy: 'never' });
     expect(turn.input[0].text).toBe('raw question');
     expect(thread.developerInstructions).toContain('只读');
+  });
+
+  it('adds loopback cekai-kb MCP launch overrides and KB guidance only when configured', () => {
+    const plain = publicCodexLaunchSpec();
+    expect(plain.args.join(' ')).not.toContain('cekai-kb');
+    const withKb = publicCodexLaunchSpec({ kbMcpUrl: 'http://127.0.0.1:45678/mcp/token123' });
+    expect(withKb.args).toContain('mcp_servers.cekai-kb.url="http://127.0.0.1:45678/mcp/token123"');
+    expect(withKb.args).toContain('mcp_servers.cekai-kb.required=false');
+    const instructions = publicDeveloperInstructions({ name: 'cekai-doc', projectName: '策凯平台', entryDocPath: '10-项目/策凯平台/项目入口.md' });
+    expect(instructions).toContain('cekai-kb');
+    expect(instructions).toContain('策凯平台');
+    expect(instructions).toContain('90-原始资料/');
   });
 
   it('reuses one Codex thread per registered workspace but starts a new turn', async () => {

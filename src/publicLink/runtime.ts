@@ -6,6 +6,8 @@ import path from 'node:path';
 import { createPublicLinkApi, type PublicLinkApi } from './api.js';
 import { createPublicLinkConfigStore, defaultPublicLinkRuntimePath, replacePublicLinkFile, writePublicLinkFile, type PublicLinkConfigStore } from './config.js';
 import { createPublicCodexRuntime, type PublicCodexRuntime } from './codex.js';
+import { defaultPublicLinkKbIndexPath, syncKnowledgeBaseIndex } from './kbIndex.js';
+import { startPublicKbMcpHttpServer, type PublicKbMcpHandle } from './kbMcp.js';
 import { readPublicSourceRuntimeIdentity, verifyPublicSourcePackage } from './packageIdentity.js';
 import { validatePublicLinkWorkspace } from './workspace.js';
 import { assertNoPendingUpdate } from './updateState.js';
@@ -55,7 +57,9 @@ export function createPublicLinkRuntime(input: {
     const config = await configStore.load();
     if (config) await api.uploadObservation?.(config.serverUrl, config.credential, sequence, observation);
   });
-  const codex = input.codex ?? createPublicCodexRuntime();
+  let kbMcp: PublicKbMcpHandle | undefined;
+  let kbMcpConfigKey: string | undefined;
+  const codex = input.codex ?? createPublicCodexRuntime({ kbMcpUrl: () => kbMcp?.endpoint });
   const runtimePath = path.resolve(input.runtimePath ?? defaultPublicLinkRuntimePath());
   const pollMs = bounded(input.pollMs ?? 2_000, 250, 60_000);
   const leaseMs = bounded(input.leaseMs ?? 120_000, 30_000, 600_000);
@@ -108,7 +112,7 @@ export function createPublicLinkRuntime(input: {
     }
   };
 
-  const runtimeHealth = (): PublicLinkRuntimeHealth => {
+  const runtimeHealth = (config?: PublicLinkConfig): PublicLinkRuntimeHealth => {
     const root = process.env.CEKAI_LINK_SOURCE_PACKAGE_ROOT;
     let artifactIntegrity: PublicLinkRuntimeHealth['artifactIntegrity'] = 'unverified';
     if (root) {
@@ -117,10 +121,31 @@ export function createPublicLinkRuntime(input: {
         artifactIntegrity = artifact.packageArtifactId === input.identity?.publicPackageArtifactId ? 'verified' : 'invalid';
       } catch { artifactIntegrity = 'invalid'; }
     }
-    return { artifactIntegrity, agentRuntime: {
-      total: currentTask ? 1 : 0, active: currentTask && !recoveryTask ? 1 : 0,
-      recoveryRequired: recoveryTask ? 1 : 0, resumable: 0
-    } };
+    const kbConfig = config?.knowledgeBase;
+    const kbIndex = kbMcp?.currentIndex();
+    const knowledgeBase: PublicLinkRuntimeHealth['knowledgeBase'] = kbConfig
+      ? kbIndex
+        ? {
+            configured: true,
+            name: kbConfig.name,
+            status: 'ready',
+            docCount: kbIndex.stats.docCount,
+            activeDocCount: kbIndex.stats.activeDocCount,
+            chunkCount: kbIndex.stats.chunkCount,
+            indexRevision: kbIndex.indexRevision,
+            lastIndexedAt: kbIndex.indexedAt,
+            lastSyncDurationMs: kbIndex.durationMs
+          }
+        : { configured: true, name: kbConfig.name, status: 'unavailable' }
+      : undefined;
+    return {
+      artifactIntegrity,
+      agentRuntime: {
+        total: currentTask ? 1 : 0, active: currentTask && !recoveryTask ? 1 : 0,
+        recoveryRequired: recoveryTask ? 1 : 0, resumable: 0
+      },
+      ...(knowledgeBase ? { knowledgeBase } : {})
+    };
   };
 
   const publish = (): Promise<void> => {
@@ -148,13 +173,97 @@ export function createPublicLinkRuntime(input: {
     return config;
   };
 
+  const closeKbMcp = async (): Promise<void> => {
+    const current = kbMcp;
+    kbMcp = undefined;
+    kbMcpConfigKey = undefined;
+    if (current) await current.close();
+  };
+
+  const ensureKbMcp = async (config: PublicLinkConfig): Promise<PublicKbMcpHandle | undefined> => {
+    const kb = config.knowledgeBase;
+    if (!kb) {
+      await closeKbMcp();
+      return undefined;
+    }
+    const key = `${kb.rootIdentity}:${kb.name}:${kb.projectScope ?? ''}:${config.workspace?.canonicalRoot ?? ''}`;
+    if (kbMcp && kbMcpConfigKey === key) return kbMcp;
+    await closeKbMcp();
+    try {
+      kbMcp = await startPublicKbMcpHttpServer({
+        config: kb,
+        indexPath: defaultPublicLinkKbIndexPath(configStore.filePath),
+        defaultWorkspaceRoot: config.workspace?.canonicalRoot
+      });
+      kbMcpConfigKey = key;
+      return kbMcp;
+    } catch {
+      kbMcp = undefined;
+      kbMcpConfigKey = undefined;
+      return undefined;
+    }
+  };
+
   const heartbeat = async (config: PublicLinkConfig): Promise<void> => {
     await loadSequence();
-    const health = runtimeHealth();
+    const health = runtimeHealth(config);
     if (health.artifactIntegrity === 'invalid') throw new Error('Public Link package integrity is invalid');
     if (!Number.isSafeInteger(sequence + 1)) throw new Error('Link heartbeat sequence is exhausted');
     sequence += 1;
     await api.heartbeat(config.serverUrl, config.credential, { sequence, ...(currentTask ? { currentTaskId: currentTask } : {}), ...(input.identity ? { identity: input.identity } : {}), runtimeHealth: health });
+  };
+
+  const processPendingControlCommand = async (config: PublicLinkConfig): Promise<void> => {
+    if (!api.claimControlCommand || !api.completeControlCommand) return;
+    let command;
+    try {
+      command = await api.claimControlCommand(config.serverUrl, config.credential);
+    } catch {
+      // Older Central deployments without /api/worker/control/* remain fully compatible.
+      return;
+    }
+    if (!command) return;
+    if (command.type === 'kb_sync') {
+      if (!config.knowledgeBase) {
+        await api.completeControlCommand(config.serverUrl, config.credential, {
+          commandId: command.commandId,
+          outcome: 'failed',
+          errorCode: 'kb-unconfigured'
+        }).catch(() => undefined);
+        return;
+      }
+      try {
+        const result = kbMcp
+          ? await kbMcp.sync(command.payload.mode)
+          : await syncKnowledgeBaseIndex({
+              config: config.knowledgeBase,
+              indexPath: defaultPublicLinkKbIndexPath(configStore.filePath),
+              mode: command.payload.mode
+            });
+        await api.completeControlCommand(config.serverUrl, config.credential, {
+          commandId: command.commandId,
+          outcome: 'succeeded',
+          summary: {
+            docCount: result.index.stats.docCount,
+            activeDocCount: result.index.stats.activeDocCount,
+            chunkCount: result.index.stats.chunkCount,
+            added: result.added,
+            updated: result.updated,
+            removed: result.removed,
+            unchanged: result.unchanged,
+            durationMs: result.durationMs,
+            indexedAt: result.index.indexedAt
+          }
+        }).catch(() => undefined);
+        await heartbeat(config).catch(() => undefined);
+      } catch {
+        await api.completeControlCommand(config.serverUrl, config.credential, {
+          commandId: command.commandId,
+          outcome: 'failed',
+          errorCode: 'kb-sync-failed'
+        }).catch(() => undefined);
+      }
+    }
   };
 
   const runOnce = async (signal?: AbortSignal): Promise<'no-task' | 'completed' | 'failed'> => {
@@ -166,7 +275,7 @@ export function createPublicLinkRuntime(input: {
     // Registration is refreshed on each poll; it is not a new process startup.
     if (state !== 'running') state = 'starting';
     lastError = undefined; await publish();
-    const health = runtimeHealth();
+    const health = runtimeHealth(config);
     if (health.artifactIntegrity === 'invalid') throw new Error('Public Link package integrity is invalid');
     const registered = await api.register(config.serverUrl, config.credential, input.identity, config.deviceName, workspace.projectId, health);
     sequence = Math.max(sequence, registered.heartbeatSequence ?? 0);
@@ -175,6 +284,7 @@ export function createPublicLinkRuntime(input: {
     if (recoveryTask) throw new Error('Link runtime recovery required; inspect the previous task before restarting');
     await assertNoPendingUpdate(configStore.filePath);
     state = 'running'; await publish();
+    await processPendingControlCommand(config);
     const task = await api.claim(config.serverUrl, config.credential, leaseMs);
     if (!task) { await heartbeat(config); return 'no-task'; }
     currentTask = task.taskId; state = 'busy';
@@ -215,6 +325,7 @@ export function createPublicLinkRuntime(input: {
       await maintenance;
       if (expiry) clearTimeout(expiry);
     };
+    let startedKbForTask = false;
     try {
       await publish();
       await heartbeat(config);
@@ -224,10 +335,18 @@ export function createPublicLinkRuntime(input: {
         || observed.rootIdentity !== workspace.rootIdentity || observed.workspaceKind !== workspace.workspaceKind) throw new Error('Registered workspace identity has changed; run setup with an explicitly registered workspace');
       if (task.leaseExpiresAt <= Date.now()) throw new Error('Link task lease lost');
       armExpiry(task.leaseExpiresAt); schedule();
+      let activeKb = kbMcp;
+      if (!activeKb && config.knowledgeBase) {
+        activeKb = await ensureKbMcp(config);
+        startedKbForTask = Boolean(activeKb);
+      }
+      if (activeKb) await activeKb.ensureFresh().catch(() => undefined);
+      const kbContext = activeKb?.projectHint(workspace.canonicalRoot);
       observation.start();
       const answer = await codex.runTurn({
         workspaceKey: workspace.workspaceId, bindingRef: task.bindingRef, cwd: workspace.canonicalRoot,
         request: new TextDecoder('utf-8', { fatal: true }).decode(task.requestBytes), timeoutMs: turnTimeoutMs, signal: taskController.signal,
+        ...(kbContext ? { kbContext } : {}),
         onLifecycle: async stage => { observation.lifecycle(stage); await publish(); }
       });
       observation.end();
@@ -251,6 +370,7 @@ export function createPublicLinkRuntime(input: {
     } finally {
       telemetry.emit(observation.summarize(outcome, completion, category));
       await stopMaintenance();
+      if (startedKbForTask) await closeKbMcp();
       shutdown.signal.removeEventListener('abort', cancel);
       currentTask = recoveryTask;
       await heartbeat(config).catch(() => undefined);
@@ -265,7 +385,8 @@ export function createPublicLinkRuntime(input: {
         await loadSequence();
         stopped = false; state = 'starting'; await publish();
         try {
-          await loadConfig();
+          const config = await loadConfig();
+          await ensureKbMcp(config);
           await codex.start();
           while (!shutdown.signal.aborted && !stopped) {
             const outcome = await runOnce(shutdown.signal).catch(async (error) => {
@@ -281,12 +402,12 @@ export function createPublicLinkRuntime(input: {
           throw error;
         } finally {
           state = 'stopped'; currentTask = recoveryTask;
-          try { await publish(); } finally { await codex.close(); }
+          try { await publish(); } finally { await codex.close(); await closeKbMcp(); }
         }
       }, signal);
     },
     status() { return { state, pid: process.pid, sequence, ...(currentTask ? { currentTask } : {}), ...(lastError ? { lastError } : {}), updatedAt: new Date().toISOString() }; },
-    async stop() { if (owning) { stopped = true; shutdown.abort(new Error('Link runtime stopped')); } await codex.close(); }
+    async stop() { if (owning) { stopped = true; shutdown.abort(new Error('Link runtime stopped')); } await codex.close(); await closeKbMcp(); }
   };
 }
 

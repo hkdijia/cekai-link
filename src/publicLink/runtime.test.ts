@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { createPublicLinkRuntime, type PublicLinkRuntimeStatus } from './runtime.js';
+import { validatePublicLinkKnowledgeBase } from './kbIndex.js';
 import type { PublicLinkApi } from './api.js';
 import type { PublicLinkConfigStore } from './config.js';
 import type { PublicCodexRuntime } from './codex.js';
@@ -334,5 +335,27 @@ describe('public Link read-only runtime', () => {
     await expect(runtime.runOnce()).rejects.toThrow('runtime lock exists');
     expect(await readFile(lock, 'utf8')).toBe('unknown-owner');
     await expect(readFile(runtimePath, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('claims and executes a Central kb_sync control command without writing to the vault', async () => {
+    const vaultRoot = await mkdtemp(path.join(os.tmpdir(), 'public-link-kb-ctrl-'));
+    roots.push(vaultRoot);
+    await writeFile(path.join(vaultRoot, 'note.md'), '---\ntitle: 业务说明\nstatus: active\n---\n# 内容\n测试文档\n');
+    const knowledgeBase = await validatePublicLinkKnowledgeBase(vaultRoot);
+    const claimControlCommand = vi.fn(async () => ({ commandId: 'ctrl_1', type: 'kb_sync' as const, payload: { mode: 'full' as const } }));
+    const completeControlCommand = vi.fn(async () => undefined);
+    const { runtime, configStore } = await fixture({
+      claim: vi.fn(async () => undefined),
+      claimControlCommand,
+      completeControlCommand
+    });
+    vi.spyOn(configStore, 'load').mockResolvedValue({ ...config, knowledgeBase });
+    await expect(runtime.runOnce()).resolves.toBe('no-task');
+    expect(claimControlCommand).toHaveBeenCalledOnce();
+    expect(completeControlCommand).toHaveBeenCalledWith(config.serverUrl, config.credential, expect.objectContaining({
+      commandId: 'ctrl_1',
+      outcome: 'succeeded',
+      summary: expect.objectContaining({ docCount: 1, activeDocCount: 1 })
+    }));
   });
 });

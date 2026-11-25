@@ -42,8 +42,14 @@ async function refreshIdentity(root: string, files = publicSourcePackageFiles(ro
 describe('independent public source identity', () => {
   it('retains the exact previous format for inspection without weakening current client startup or content checks', async () => {
     const { root } = await fixture();
+    const kbModules = ['dist/publicLink/kbIndex.js', 'dist/publicLink/kbMcp.js'];
+    for (const file of kbModules) await rm(path.join(root, file));
+    const beforeKb = SOURCE_PACKAGE_FILES.filter(file => !kbModules.includes(file));
+    await refreshIdentity(root, beforeKb);
+    expect(verifyPublicSourcePackage(root, { allowPreviousInventory: true }).files).toEqual(beforeKb);
+    expect(() => verifyPublicSourcePackage(root)).toThrow('identity is invalid');
     await rm(path.join(root, 'dist/publicLink/observation.js'));
-    const beforeObservation = SOURCE_PACKAGE_FILES.filter(file => file !== 'dist/publicLink/observation.js');
+    const beforeObservation = beforeKb.filter(file => file !== 'dist/publicLink/observation.js');
     await refreshIdentity(root, beforeObservation);
     expect(verifyPublicSourcePackage(root, { allowPreviousInventory: true }).files).toEqual(beforeObservation);
     expect(() => verifyPublicSourcePackage(root)).toThrow('identity is invalid');

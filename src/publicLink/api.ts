@@ -9,6 +9,8 @@ import {
   parseCentralSnapshot,
   type PublicLinkCentralSnapshot,
   type PublicLinkConfig,
+  type PublicLinkControlCommand,
+  type PublicLinkControlCommandCompletion,
   type PublicLinkDigest,
   type PublicLinkFailureReason,
   type PublicLinkRuntimeIdentity,
@@ -19,6 +21,8 @@ import {
 
 export interface PublicLinkApi {
   uploadObservation?(serverUrl: string, credential: string, sequence: number, observation: PublicLinkObservation): Promise<void>;
+  claimControlCommand?(serverUrl: string, credential: string): Promise<PublicLinkControlCommand | undefined>;
+  completeControlCommand?(serverUrl: string, credential: string, completion: PublicLinkControlCommandCompletion): Promise<void>;
   pair(serverUrl: string, code: string, deviceName: string, identity?: PublicLinkRuntimeIdentity): Promise<Pick<PublicLinkConfig, 'credential' | 'workerId' | 'deviceId'>>;
   register(serverUrl: string, credential: string, identity?: PublicLinkRuntimeIdentity, deviceName?: string, projectId?: string, runtimeHealth?: PublicLinkRuntimeHealth): Promise<{ readonly heartbeatSequence?: number }>;
   heartbeat(serverUrl: string, credential: string, input: { sequence: number; currentTaskId?: string; identity?: PublicLinkRuntimeIdentity; runtimeHealth?: PublicLinkRuntimeHealth }): Promise<void>;
@@ -37,6 +41,24 @@ export function createPublicLinkApi(fetchPort: typeof fetch = fetch, options: { 
   return {
     async uploadObservation(serverUrl, credential, sequence, observation) {
       await expectOk(post(serverUrl, '/api/worker/runtime-observations', credential, { schemaVersion: 1, sequence, observation }), 'runtime observation');
+    },
+    async claimControlCommand(serverUrl, credential) {
+      const response = objectValue(await post(serverUrl, '/api/worker/control/claim', credential, {}), 'control command claim');
+      if (response.ok === false && response.code === 'no-command') return undefined;
+      if (response.ok !== true) throw new Error('Central rejected control command claim');
+      const command = objectValue(response.command, 'control command');
+      const payload = objectValue(command.payload, 'control command payload');
+      if (command.type !== 'kb_sync' || (payload.mode !== 'incremental' && payload.mode !== 'full')) {
+        throw new Error('Control command payload is unsupported');
+      }
+      return {
+        commandId: assertIdentifier(command.commandId, 'commandId'),
+        type: 'kb_sync',
+        payload: { mode: payload.mode }
+      };
+    },
+    async completeControlCommand(serverUrl, credential, completion) {
+      await expectOk(post(serverUrl, '/api/worker/control/complete', credential, completion), 'control command completion');
     },
     async pair(serverUrl, code, deviceName, identity) {
       requirePublicIdentity(serverUrl, identity);

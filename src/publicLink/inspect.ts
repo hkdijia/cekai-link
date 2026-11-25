@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createPublicLinkApi } from './api.js';
 import { readPublicCodexInstallation } from './codex.js';
 import { createPublicLinkConfigStore, defaultPublicLinkRuntimePath } from './config.js';
+import { defaultPublicLinkKbIndexPath, readKnowledgeBaseIndex } from './kbIndex.js';
 import { readPublicLinkRuntimeStatus, type PublicLinkRuntimeStatus } from './runtime.js';
 import { verifyPublicSourcePackage, readPublicSourceRuntimeIdentity } from './packageIdentity.js';
 import { digestValue, type PublicLinkCentralSnapshot, type PublicLinkConfig } from './protocol.js';
@@ -43,6 +44,15 @@ export interface PublicLinkSnapshot {
   readonly scope: { readonly registeredProjectCount: number | null };
   readonly sources: { readonly localConfiguration: 'available' | 'invalid'; readonly central: 'available' | 'unavailable' };
   readonly lifecycle: { readonly service: 'absent' | 'enabled' | 'disabled' | 'unknown'; readonly update: 'none' | 'pending' | 'completed' | 'unknown' };
+  readonly knowledgeBase: {
+    readonly configured: boolean;
+    readonly name?: string;
+    readonly status: 'ready' | 'unindexed' | 'unavailable' | 'unconfigured';
+    readonly docCount?: number;
+    readonly activeDocCount?: number;
+    readonly chunkCount?: number;
+    readonly lastIndexedAt?: string;
+  };
   readonly nextAction: { readonly code: 'resume-update' | 'configure-compatibility' | 'install-codex' | 'repair-local-configuration' | 'resolve-recovery' | 'diagnose-codex' | 'diagnose-central' | 'pair-device' | 'register-workspace' | 'start-link' | 'bind-conversation' | 'retry-central-inspection' | 'ask-project-question'; readonly label: string; readonly reason: string };
 }
 
@@ -96,6 +106,7 @@ export async function readPublicLinkSnapshot(input: {
     : service === 'unknown' || update === 'unknown' ? decision('unavailable', 'repair-local-configuration', '核对本机生命周期记录', '升级或服务记录无法确认，保留文件并联系部署方，不删除锁。')
     : selectNext({ localConfiguration, runtimeInvalid, pairing, workspaceRegistration, launcher, heartbeat, artifact, central, centralCompatibility, centralDispatchReady, codexInstallation, lastFailure, recoveryPending });
   if (next.action.code === 'start-link' && service !== 'absent') next.action = { code: 'start-link', label: '运行 cekai-link service start', reason: service === 'disabled' ? '后台服务由用户停用；显式start才恢复，run不会自动启用服务。' : '后台服务已登记但当前未运行；先正常start，失败时按inspect下一步处理。' };
+  const knowledgeBase = await readKnowledgeBaseSummary(config, store.filePath);
   return {
     schemaVersion: 1, overall: next.overall,
     setup: { installation: 'installed', pairing, workspaceRegistration, conversationBinding: central?.conversationBinding ?? 'unavailable' },
@@ -104,7 +115,31 @@ export async function readPublicLinkSnapshot(input: {
       ...(artifact.source ? { publicSourceRevision: artifact.source.revision, packageArtifactId: artifact.source.artifactId, compatibilityMapping: artifact.source.mapping } : {}), centralCompatibility, centralDispatchReady },
     scope: { registeredProjectCount: config?.workspace ? 1 : config ? 0 : null },
     sources: { localConfiguration, central: central ? 'available' : 'unavailable' },
-    lifecycle: { service, update }, nextAction: next.action
+    lifecycle: { service, update },
+    knowledgeBase,
+    nextAction: next.action
+  };
+}
+
+async function readKnowledgeBaseSummary(
+  config: PublicLinkConfig | undefined,
+  configPath: string
+): Promise<PublicLinkSnapshot['knowledgeBase']> {
+  const kb = config?.knowledgeBase;
+  if (!kb) return { configured: false, status: 'unconfigured' };
+  if (!existsSync(kb.canonicalRoot)) return { configured: true, name: kb.name, status: 'unavailable' };
+  const indexed = await readKnowledgeBaseIndex(defaultPublicLinkKbIndexPath(configPath));
+  if (!indexed || indexed.rootIdentity !== kb.rootIdentity) {
+    return { configured: true, name: kb.name, status: 'unindexed' };
+  }
+  return {
+    configured: true,
+    name: kb.name,
+    status: 'ready',
+    docCount: indexed.stats.docCount,
+    activeDocCount: indexed.stats.activeDocCount,
+    chunkCount: indexed.stats.chunkCount,
+    lastIndexedAt: indexed.indexedAt
   };
 }
 

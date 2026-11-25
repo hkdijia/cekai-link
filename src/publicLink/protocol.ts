@@ -20,6 +20,16 @@ export interface PublicLinkWorkspace {
   readonly workspaceKind: PublicLinkWorkspaceKind;
 }
 
+export interface PublicLinkKnowledgeBaseConfig {
+  readonly kind: 'obsidian-vault';
+  readonly name: string;
+  /** Local vault path only; never sent to Central. */
+  readonly canonicalRoot: string;
+  readonly rootIdentity: PublicLinkDigest;
+  readonly autoSyncOnAsk: boolean;
+  readonly projectScope?: string;
+}
+
 export interface PublicLinkConfig {
   readonly version: 1;
   readonly serverUrl: string;
@@ -30,6 +40,8 @@ export interface PublicLinkConfig {
   /** Local file reference only; never sent to Central. */
   readonly compatibilityPath?: string;
   readonly workspace?: PublicLinkWorkspace;
+  /** Optional local read-only Obsidian knowledge base; never synced to Central. */
+  readonly knowledgeBase?: PublicLinkKnowledgeBaseConfig;
 }
 
 export interface PublicLinkRuntimeIdentity {
@@ -44,6 +56,42 @@ export interface PublicLinkRuntimeIdentity {
   readonly componentDigests: { readonly mcp: PublicLinkDigest; readonly schemas: PublicLinkDigest; readonly skills: PublicLinkDigest };
 }
 
+export interface PublicLinkKnowledgeBaseHealth {
+  readonly configured: boolean;
+  readonly name?: string;
+  readonly status: 'ready' | 'unindexed' | 'unavailable' | 'unconfigured';
+  readonly docCount?: number;
+  readonly activeDocCount?: number;
+  readonly chunkCount?: number;
+  readonly indexRevision?: string;
+  readonly lastIndexedAt?: string;
+  readonly lastSyncDurationMs?: number;
+  readonly lastErrorCode?: 'vault-missing' | 'vault-unreadable' | 'index-write-failed' | 'unknown';
+}
+
+export interface PublicLinkControlCommand {
+  readonly commandId: string;
+  readonly type: 'kb_sync';
+  readonly payload: { readonly mode: 'incremental' | 'full' };
+}
+
+export interface PublicLinkControlCommandCompletion {
+  readonly commandId: string;
+  readonly outcome: 'succeeded' | 'failed';
+  readonly summary?: {
+    readonly docCount: number;
+    readonly activeDocCount: number;
+    readonly chunkCount: number;
+    readonly added: number;
+    readonly updated: number;
+    readonly removed: number;
+    readonly unchanged: number;
+    readonly durationMs: number;
+    readonly indexedAt: string;
+  };
+  readonly errorCode?: string;
+}
+
 /** Existing Central health contract, without message bodies or workspace paths. */
 export interface PublicLinkRuntimeHealth {
   readonly artifactIntegrity: 'verified' | 'unverified' | 'invalid';
@@ -53,6 +101,7 @@ export interface PublicLinkRuntimeHealth {
     readonly recoveryRequired: number;
     readonly resumable: number;
   };
+  readonly knowledgeBase?: PublicLinkKnowledgeBaseHealth;
 }
 
 export interface PublicLinkCentralSnapshot {
@@ -94,25 +143,41 @@ export type PublicLinkFailureReason =
 
 export function parsePublicLinkConfig(value: unknown): PublicLinkConfig {
   const record = objectValue(value, 'Link configuration');
-  assertKeys(record, ['version', 'serverUrl', 'credential', 'workerId', 'deviceId', 'deviceName', 'workspace', 'compatibilityPath'], 'Link configuration');
+  assertKeys(record, ['version', 'serverUrl', 'credential', 'workerId', 'deviceId', 'deviceName', 'workspace', 'compatibilityPath', 'knowledgeBase'], 'Link configuration');
   if (record.version !== 1) throw new Error('Link configuration version is unsupported');
-  const base = {
+  const base: PublicLinkConfig = {
     version: 1 as const,
     serverUrl: httpsServerUrl(stringValue(record.serverUrl, 'serverUrl')),
     credential: stringValue(record.credential, 'credential'),
     workerId: stringValue(record.workerId, 'workerId'),
     deviceId: stringValue(record.deviceId, 'deviceId'),
     deviceName: stringValue(record.deviceName, 'deviceName'),
-    ...(record.compatibilityPath === undefined ? {} : { compatibilityPath: absoluteLocalPath(record.compatibilityPath) })
+    ...(record.compatibilityPath === undefined ? {} : { compatibilityPath: absoluteLocalPath(record.compatibilityPath, 'compatibilityPath') }),
+    ...(record.workspace === undefined ? {} : { workspace: parseWorkspace(record.workspace) }),
+    ...(record.knowledgeBase === undefined ? {} : { knowledgeBase: parseKnowledgeBase(record.knowledgeBase) })
   };
-  if (record.workspace === undefined) return base;
-  return { ...base, workspace: parseWorkspace(record.workspace) };
+  return base;
 }
 
-function absoluteLocalPath(value: unknown): string {
-  const result = stringValue(value, 'compatibilityPath');
-  if (!path.isAbsolute(result)) throw new Error('compatibilityPath is invalid');
+function absoluteLocalPath(value: unknown, label: string): string {
+  const result = stringValue(value, label);
+  if (!path.isAbsolute(result)) throw new Error(`${label} is invalid`);
   return result;
+}
+
+export function parseKnowledgeBase(value: unknown): PublicLinkKnowledgeBaseConfig {
+  const record = objectValue(value, 'knowledgeBase');
+  assertKeys(record, ['kind', 'name', 'canonicalRoot', 'rootIdentity', 'autoSyncOnAsk', 'projectScope'], 'knowledgeBase');
+  if (record.kind !== 'obsidian-vault') throw new Error('knowledgeBase.kind is invalid');
+  if (typeof record.autoSyncOnAsk !== 'boolean') throw new Error('knowledgeBase.autoSyncOnAsk is invalid');
+  return {
+    kind: 'obsidian-vault',
+    name: stringValue(record.name, 'knowledgeBase.name'),
+    canonicalRoot: absoluteLocalPath(record.canonicalRoot, 'knowledgeBase.canonicalRoot'),
+    rootIdentity: digestValue(record.rootIdentity, 'knowledgeBase.rootIdentity'),
+    autoSyncOnAsk: record.autoSyncOnAsk,
+    ...(record.projectScope === undefined ? {} : { projectScope: stringValue(record.projectScope, 'knowledgeBase.projectScope') })
+  };
 }
 
 export function parseWorkspace(value: unknown): PublicLinkWorkspace {
