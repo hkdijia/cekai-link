@@ -140,12 +140,15 @@ export function renderPublicLinkLocalUiHtml(localToken: string): string {
     </section>
 
     <section class="card">
-      <h2>Codex 实时调参 <span id="codexDirtyBadge" class="badge ok">热生效</span></h2>
+      <h2>Codex 模型与连接 <span id="codexModeBadge" class="badge ok">跟随 cc-switch</span></h2>
       <div id="codexDefaultsHint" class="hint">正在读取本机 ~/.codex/config.toml 摘要...</div>
       <div class="form-grid">
         <label class="field">
-          模型覆盖（留空=继承本机默认）
-          <input id="fModel" type="text" placeholder="inherit（如 gpt-5-mini）" autocomplete="off">
+          连接方式
+          <select id="fProviderMode">
+            <option value="inherit">跟随本机 Codex / cc-switch（默认）</option>
+            <option value="custom">Link 独立自定义连接（不改 ~/.codex）</option>
+          </select>
         </label>
         <label class="field">
           推理档位（reasoningEffort）
@@ -159,11 +162,38 @@ export function renderPublicLinkLocalUiHtml(localToken: string): string {
           </select>
         </label>
       </div>
+      <div id="customProviderBox" class="hidden" style="border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:12px;background:#f8fafc;">
+        <div class="form-grid" style="margin-bottom:8px;">
+          <label class="field">
+            Base URL（OpenAI Responses 兼容）
+            <input id="fBaseUrl" type="url" placeholder="https://your-gateway/v1" autocomplete="off">
+          </label>
+          <label class="field">
+            API Key（只写不回显，仅存本机）
+            <input id="fApiKey" type="password" placeholder="sk-..." autocomplete="new-password">
+          </label>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
+          <span id="apiKeyStatusHint" class="hint" style="margin:0;">未保存 API Key</span>
+          <label id="clearApiKeyWrap" class="checkbox hidden" style="margin:0;">
+            <input id="fClearApiKey" type="checkbox">
+            清除已保存 API Key
+          </label>
+        </div>
+        <div id="codexTestResult" class="hint hidden" style="margin:8px 0 0;"></div>
+      </div>
+      <div class="form-grid">
+        <label class="field">
+          <span id="fModelLabel">模型覆盖（留空=继承本机默认）</span>
+          <input id="fModel" type="text" placeholder="inherit（如 gpt-5-mini）" autocomplete="off">
+        </label>
+      </div>
       <label class="checkbox">
         <input id="fIsolateMcp" type="checkbox" checked>
         隔离本机无关全局 MCP（仅保留 cekai-kb，加速问答启动）
       </label>
       <div class="actions-row">
+        <button id="testCodexBtn" class="hidden" type="button">测试连接</button>
         <button id="saveCodexBtn" class="primary" type="button">保存并立即热生效</button>
       </div>
     </section>
@@ -251,16 +281,32 @@ export function renderPublicLinkLocalUiHtml(localToken: string): string {
     const d = data.codexDefaults || {};
     const mcps = Array.isArray(d.globalMcpServers) && d.globalMcpServers.length ? d.globalMcpServers.join(', ') : '无';
     $('codexDefaultsHint').textContent =
-      '本机 ~/.codex/config.toml 检测：默认模型=' + (d.defaultModel || '未声明') +
+      '本机 ~/.codex/config.toml 检测：Provider=' + (d.defaultProvider || '默认') +
+      '，默认模型=' + (d.defaultModel || '未声明') +
       '，默认推理档位=' + (d.defaultReasoningEffort || '未声明') +
       '，全局 MCP=' + mcps;
 
     const codex = data.codex || {};
+    const provider = codex.provider || { mode: 'inherit', baseUrl: '', hasApiKey: false, wireApi: 'responses' };
+    if (provider.mode === 'custom') {
+      let hostLabel = '独立连接';
+      try { hostLabel = '独立连接 · ' + new URL(provider.baseUrl).host; } catch {}
+      setBadge($('codexModeBadge'), hostLabel, 'warn');
+    } else {
+      setBadge($('codexModeBadge'), '跟随 cc-switch', 'ok');
+    }
     if (!formDirty || !formInitialized) {
+      $('fProviderMode').value = provider.mode === 'custom' ? 'custom' : 'inherit';
+      $('fBaseUrl').value = provider.baseUrl || '';
+      $('fApiKey').value = '';
+      $('fClearApiKey').checked = false;
       $('fModel').value = codex.model && codex.model !== 'inherit' ? codex.model : '';
       $('fEffort').value = codex.reasoningEffort || 'low';
       $('fIsolateMcp').checked = codex.isolateMcpServers !== false;
+      updateProviderUi(provider.hasApiKey === true);
       formInitialized = true;
+    } else {
+      updateApiKeyHint(provider.hasApiKey === true);
     }
 
     const kb = data.knowledgeBase || {};
@@ -285,25 +331,84 @@ export function renderPublicLinkLocalUiHtml(localToken: string): string {
     }
   }
 
-  for (const id of ['fModel', 'fEffort', 'fIsolateMcp']) {
+  let savedHasApiKey = false;
+  function updateApiKeyHint(hasKey) {
+    savedHasApiKey = Boolean(hasKey);
+    $('fApiKey').placeholder = savedHasApiKey ? '已保存（留空保持不变，输入新值可覆盖）' : 'sk-...';
+    $('apiKeyStatusHint').textContent = savedHasApiKey ? '状态：已安全保存本机 API Key（不回显明文）' : '状态：尚未保存 API Key';
+    if (savedHasApiKey) $('clearApiKeyWrap').classList.remove('hidden');
+    else $('clearApiKeyWrap').classList.add('hidden');
+  }
+  function updateProviderUi(hasKey) {
+    if (hasKey !== undefined) updateApiKeyHint(hasKey);
+    const isCustom = $('fProviderMode').value === 'custom';
+    $('customProviderBox').classList.toggle('hidden', !isCustom);
+    $('testCodexBtn').classList.toggle('hidden', !isCustom);
+    $('fModelLabel').textContent = isCustom ? '模型名（独立连接必填）' : '模型覆盖（留空=继承本机默认）';
+    $('fModel').placeholder = isCustom ? '例如：gpt-5-mini' : 'inherit（如 gpt-5-mini）';
+  }
+
+  for (const id of ['fProviderMode', 'fBaseUrl', 'fApiKey', 'fClearApiKey', 'fModel', 'fEffort', 'fIsolateMcp']) {
     $(id).addEventListener('input', () => { formDirty = true; });
-    $(id).addEventListener('change', () => { formDirty = true; });
+    $(id).addEventListener('change', () => {
+      formDirty = true;
+      if (id === 'fProviderMode') updateProviderUi();
+    });
   }
 
   $('refreshBtn').addEventListener('click', () => { void refresh(); });
+
+  $('testCodexBtn').addEventListener('click', async () => {
+    const btn = $('testCodexBtn');
+    const out = $('codexTestResult');
+    btn.disabled = true;
+    out.classList.remove('hidden');
+    out.textContent = '正在测试连接...';
+    out.style.color = 'var(--muted)';
+    try {
+      const res = await api('/api/local/codex-test', 'POST', {
+        baseUrl: $('fBaseUrl').value.trim(),
+        model: $('fModel').value.trim(),
+        apiKey: $('fApiKey').value.trim(),
+        clearApiKey: $('fClearApiKey').checked
+      });
+      if (res.ok) {
+        out.style.color = 'var(--ok-fg)';
+        out.textContent = '连接成功（HTTP ' + res.status + '，耗时 ' + res.latencyMs + ' ms）';
+      } else {
+        out.style.color = 'var(--err-fg)';
+        out.textContent = '连接失败：' + (res.error || '未知错误') + (res.latencyMs !== undefined ? '（' + res.latencyMs + ' ms）' : '');
+      }
+    } catch (err) {
+      out.style.color = 'var(--err-fg)';
+      out.textContent = '校验未通过：' + err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
 
   $('saveCodexBtn').addEventListener('click', async () => {
     const btn = $('saveCodexBtn');
     btn.disabled = true;
     try {
+      const mode = $('fProviderMode').value === 'custom' ? 'custom' : 'inherit';
       const modelInput = $('fModel').value.trim();
       const payload = {
         model: modelInput || 'inherit',
         reasoningEffort: $('fEffort').value,
-        isolateMcpServers: $('fIsolateMcp').checked
+        isolateMcpServers: $('fIsolateMcp').checked,
+        provider: {
+          mode,
+          baseUrl: $('fBaseUrl').value.trim(),
+          apiKey: $('fApiKey').value.trim(),
+          clearApiKey: $('fClearApiKey').checked,
+          wireApi: 'responses'
+        }
       };
       const res = await api('/api/local/codex-config', 'POST', payload);
       formDirty = false;
+      $('fApiKey').value = '';
+      $('fClearApiKey').checked = false;
       showToast(res.appliedImmediately ? '已保存并立即热生效！' : '已保存，将在当前问答结束后自动生效');
       await refresh();
     } catch (err) {

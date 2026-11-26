@@ -30,7 +30,7 @@ describe('public Link local loopback UI server', () => {
     const codexCfg = path.join(root, 'codex-config.toml');
     await writeFile(
       codexCfg,
-      'model = "gpt-6.1-sol"\nmodel_reasoning_effort = "xhigh"\n[mcp_servers.computer-use]\ncommand = "demo"\n[mcp_servers.node_repl]\ncommand = "demo"\n',
+      'model_provider = "custom"\nmodel = "gpt-6.1-sol"\nmodel_reasoning_effort = "xhigh"\n[mcp_servers.computer-use]\ncommand = "demo"\n[mcp_servers.node_repl]\ncommand = "demo"\n',
       'utf8'
     );
 
@@ -61,6 +61,7 @@ describe('public Link local loopback UI server', () => {
 
     const onCodexConfigUpdated = vi.fn(async () => ({ appliedImmediately: true }));
     const onKbSynced = vi.fn(async () => undefined);
+    const testProviderConnection = vi.fn(async () => ({ ok: true, status: 200, latencyMs: 42 }));
     let recoveryTask: string | undefined = 'task-stuck-1';
     const clearRecoveryTask = vi.fn(async () => {
       const had = Boolean(recoveryTask);
@@ -84,6 +85,7 @@ describe('public Link local loopback UI server', () => {
       getKbMcp: () => undefined,
       onCodexConfigUpdated,
       onKbSynced,
+      testProviderConnection,
       readSnapshot: async () => ({
         schemaVersion: 1,
         overall: 'ready',
@@ -115,6 +117,7 @@ describe('public Link local loopback UI server', () => {
     expect(stateText).not.toContain('super-secret-bearer-token');
     const state = JSON.parse(stateText);
     expect(state.codexDefaults).toEqual({
+      defaultProvider: 'custom',
       defaultModel: 'gpt-6.1-sol',
       defaultReasoningEffort: 'xhigh',
       globalMcpServers: ['computer-use', 'node_repl']
@@ -189,5 +192,75 @@ describe('public Link local loopback UI server', () => {
     expect(clearRes.status).toBe(200);
     expect(await clearRes.json()).toEqual({ ok: true, cleared: true });
     expect(clearRecoveryTask).toHaveBeenCalledOnce();
+
+    // 7. Save custom provider connection: stores API key in local config.json, NEVER echoes it in state or POST response, preserves it on blank update, and supports connection test
+    const customSaveRes = await fetch(`${handle!.url}/api/local/codex-config`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: 'gpt-5-mini',
+        reasoningEffort: 'low',
+        isolateMcpServers: true,
+        provider: {
+          mode: 'custom',
+          baseUrl: 'https://relay.example.test/v1/',
+          apiKey: 'sk-local-only-secret-key',
+          wireApi: 'responses'
+        }
+      })
+    });
+    expect(customSaveRes.status).toBe(200);
+    const customSaveText = await customSaveRes.text();
+    expect(customSaveText).not.toContain('sk-local-only-secret-key');
+    expect(JSON.parse(customSaveText)).toMatchObject({
+      ok: true,
+      codex: {
+        model: 'gpt-5-mini',
+        provider: {
+          mode: 'custom',
+          baseUrl: 'https://relay.example.test/v1',
+          hasApiKey: true,
+          wireApi: 'responses'
+        }
+      }
+    });
+    expect((await configStore.load())?.codex?.provider?.apiKey).toBe('sk-local-only-secret-key');
+
+    const stateAfterCustomText = await (await fetch(`${handle!.url}/api/local/state`)).text();
+    expect(stateAfterCustomText).not.toContain('sk-local-only-secret-key');
+    expect(JSON.parse(stateAfterCustomText).codex.provider).toEqual({
+      mode: 'custom',
+      baseUrl: 'https://relay.example.test/v1',
+      hasApiKey: true,
+      wireApi: 'responses'
+    });
+
+    // Test connection uses saved API key when apiKey input is omitted
+    const testRes = await fetch(`${handle!.url}/api/local/codex-test`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ baseUrl: 'https://relay.example.test/v1', model: 'gpt-5-mini', apiKey: '' })
+    });
+    expect(testRes.status).toBe(200);
+    expect(await testRes.json()).toEqual({ ok: true, status: 200, latencyMs: 42 });
+    expect(testProviderConnection).toHaveBeenCalledWith({
+      baseUrl: 'https://relay.example.test/v1',
+      model: 'gpt-5-mini',
+      apiKey: 'sk-local-only-secret-key'
+    });
+
+    // Switch back to inherit while clearing saved API key
+    const inheritRes = await fetch(`${handle!.url}/api/local/codex-config`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: 'inherit',
+        reasoningEffort: 'low',
+        isolateMcpServers: true,
+        provider: { mode: 'inherit', baseUrl: '', clearApiKey: true }
+      })
+    });
+    expect(inheritRes.status).toBe(200);
+    expect((await configStore.load())?.codex?.provider).toBeUndefined();
   });
 });

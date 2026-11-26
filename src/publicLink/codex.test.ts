@@ -2,7 +2,18 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { createPublicCodexConnection, createPublicCodexRuntime, publicCodexLaunchSpec, publicDeveloperInstructions, readConfiguredCodexMcpServerNames, readPublicCodexInstallation, type PublicCodexConnection } from './codex.js';
+import {
+  createPublicCodexConnection,
+  createPublicCodexRuntime,
+  CUSTOM_CODEX_PROVIDER_ENV_KEY,
+  CUSTOM_CODEX_PROVIDER_ID,
+  publicCodexLaunchSpec,
+  publicDeveloperInstructions,
+  readConfiguredCodexMcpServerNames,
+  readPublicCodexInstallation,
+  testCustomCodexProviderConnection,
+  type PublicCodexConnection
+} from './codex.js';
 
 function connectionFixture(options: { deferTurnStart?: boolean; emitBeforeTurnStartResponse?: boolean } = {}) {
   const calls: Array<{ method: string; params: any }> = [];
@@ -107,6 +118,69 @@ describe('public Link Codex adapter', () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it('injects custom provider overrides via -c and passes API key only through child env, never argv', async () => {
+    const spec = publicCodexLaunchSpec({
+      model: 'gpt-5-mini',
+      reasoningEffort: 'low',
+      provider: {
+        mode: 'custom',
+        baseUrl: 'https://relay.example.test/v1/',
+        apiKey: 'sk-super-secret-relay-key',
+        wireApi: 'responses'
+      },
+      codexConfigPath: '/nonexistent/codex-config.toml'
+    });
+    expect(spec.args).toContain(`model_provider="${CUSTOM_CODEX_PROVIDER_ID}"`);
+    expect(spec.args).toContain(`model_providers.${CUSTOM_CODEX_PROVIDER_ID}.base_url="https://relay.example.test/v1"`);
+    expect(spec.args).toContain(`model_providers.${CUSTOM_CODEX_PROVIDER_ID}.wire_api="responses"`);
+    expect(spec.args).toContain(`model_providers.${CUSTOM_CODEX_PROVIDER_ID}.requires_openai_auth=false`);
+    expect(spec.args).toContain(`model_providers.${CUSTOM_CODEX_PROVIDER_ID}.env_key="${CUSTOM_CODEX_PROVIDER_ENV_KEY}"`);
+    expect(spec.args.join(' ')).not.toContain('sk-super-secret-relay-key');
+    expect(spec.env).toEqual({ [CUSTOM_CODEX_PROVIDER_ENV_KEY]: 'sk-super-secret-relay-key' });
+
+    const inheritedSpec = publicCodexLaunchSpec({
+      model: 'gpt-5-mini',
+      provider: {
+        mode: 'inherit',
+        baseUrl: 'https://relay.example.test/v1',
+        apiKey: 'sk-super-secret-relay-key'
+      },
+      codexConfigPath: '/nonexistent/codex-config.toml'
+    });
+    expect(inheritedSpec.args.join(' ')).not.toContain('model_provider=');
+    expect(inheritedSpec.env).toBeUndefined();
+
+    // Verify testCustomCodexProviderConnection hits /responses with Bearer header and redacts key on errors
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ id: 'resp_1' }), { status: 200 }));
+    const okRes = await testCustomCodexProviderConnection({
+      baseUrl: 'https://relay.example.test/v1/',
+      model: 'gpt-5-mini',
+      apiKey: 'sk-super-secret-relay-key',
+      fetchImpl: fetchMock as unknown as typeof fetch
+    });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://relay.example.test/v1/responses',
+      expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({ authorization: 'Bearer sk-super-secret-relay-key' })
+      })
+    );
+
+    const errFetch = vi.fn(async () => new Response(JSON.stringify({ error: { message: 'Invalid key sk-super-secret-relay-key' } }), { status: 401 }));
+    const errRes = await testCustomCodexProviderConnection({
+      baseUrl: 'https://relay.example.test/v1',
+      model: 'gpt-5-mini',
+      apiKey: 'sk-super-secret-relay-key',
+      fetchImpl: errFetch as unknown as typeof fetch
+    });
+    expect(errRes.ok).toBe(false);
+    expect(errRes.status).toBe(401);
+    expect(errRes.error).not.toContain('sk-super-secret-relay-key');
+    expect(errRes.error).toContain('[redacted]');
   });
 
   it('reuses one Codex thread per registered workspace but starts a new turn', async () => {

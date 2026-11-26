@@ -3,11 +3,19 @@ import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:
 import os from 'node:os';
 import { createInterface } from 'node:readline';
 import path from 'node:path';
-import { PUBLIC_LINK_PROFILE, type PublicLinkCodexConfig, type PublicLinkCodexReasoningEffort } from './protocol.js';
+import {
+  customProviderBaseUrl,
+  PUBLIC_LINK_PROFILE,
+  type PublicLinkCodexConfig,
+  type PublicLinkCodexCustomProvider,
+  type PublicLinkCodexReasoningEffort
+} from './protocol.js';
 
 export type PublicCodexReasoningEffort = PublicLinkCodexReasoningEffort;
 const VALID_REASONING_EFFORTS = new Set<PublicCodexReasoningEffort>(['minimal', 'low', 'medium', 'high', 'xhigh', 'inherit']);
 const DEFAULT_LINK_REASONING_EFFORT: PublicCodexReasoningEffort = 'low';
+export const CUSTOM_CODEX_PROVIDER_ID = 'cekai_link_custom';
+export const CUSTOM_CODEX_PROVIDER_ENV_KEY = 'CEKAI_LINK_CODEX_API_KEY';
 
 export type PublicCodexLifecycle = 'runtime-ready' | 'thread-started' | 'turn-started' | 'activity' | 'agent-output' | 'final-output' | 'turn-completed' | 'turn-failed' | 'runtime-failed';
 
@@ -51,7 +59,8 @@ export function createPublicCodexRuntime(options: {
       kbMcpUrl: options.kbMcpUrl?.(),
       ...(cfg?.model ? { model: cfg.model } : {}),
       ...(cfg?.reasoningEffort ? { reasoningEffort: cfg.reasoningEffort } : {}),
-      ...(cfg?.isolateMcpServers !== undefined ? { isolateMcpServers: cfg.isolateMcpServers } : {})
+      ...(cfg?.isolateMcpServers !== undefined ? { isolateMcpServers: cfg.isolateMcpServers } : {}),
+      ...(cfg?.provider ? { provider: cfg.provider } : {})
     }));
   });
   const startupTimeoutMs = options.startupTimeoutMs ?? 30_000;
@@ -148,18 +157,42 @@ export interface PublicCodexConnection {
   close(): Promise<void>;
 }
 
+export interface PublicCodexLaunchSpec {
+  readonly executable: string;
+  readonly args: readonly string[];
+  readonly env?: Readonly<Record<string, string>>;
+}
+
 export function publicCodexLaunchSpec(options: {
   readonly kbMcpUrl?: string;
   readonly model?: string;
   readonly reasoningEffort?: PublicCodexReasoningEffort;
   readonly isolateMcpServers?: boolean;
+  readonly provider?: PublicLinkCodexCustomProvider;
   readonly codexConfigPath?: string;
-} = {}): { readonly executable: string; readonly args: readonly string[] } {
+} = {}): PublicCodexLaunchSpec {
   const command = resolvePublicCodexCommand();
   const model = resolvePublicCodexModel(options.model);
   const modelArgs = model ? ['-c', `model=${JSON.stringify(model)}`] : [];
   const effort = resolvePublicCodexReasoningEffort(options.reasoningEffort);
   const effortArgs = effort !== 'inherit' ? ['-c', `model_reasoning_effort=${JSON.stringify(effort)}`] : [];
+  const providerArgs: string[] = [];
+  let env: Record<string, string> | undefined;
+  if (options.provider?.mode === 'custom' && options.provider.baseUrl) {
+    const normalized = customProviderBaseUrl(options.provider.baseUrl).url;
+    const wireApi = options.provider.wireApi ?? 'responses';
+    providerArgs.push(
+      '-c', `model_provider=${JSON.stringify(CUSTOM_CODEX_PROVIDER_ID)}`,
+      '-c', `model_providers.${CUSTOM_CODEX_PROVIDER_ID}.name="Cekai Link Custom"`,
+      '-c', `model_providers.${CUSTOM_CODEX_PROVIDER_ID}.base_url=${JSON.stringify(normalized)}`,
+      '-c', `model_providers.${CUSTOM_CODEX_PROVIDER_ID}.wire_api=${JSON.stringify(wireApi)}`,
+      '-c', `model_providers.${CUSTOM_CODEX_PROVIDER_ID}.requires_openai_auth=false`
+    );
+    if (options.provider.apiKey) {
+      providerArgs.push('-c', `model_providers.${CUSTOM_CODEX_PROVIDER_ID}.env_key=${JSON.stringify(CUSTOM_CODEX_PROVIDER_ENV_KEY)}`);
+      env = { [CUSTOM_CODEX_PROVIDER_ENV_KEY]: options.provider.apiKey };
+    }
+  }
   const isolateMcp = options.isolateMcpServers ?? (process.env.CEKAI_LINK_CODEX_ISOLATE_MCP?.trim().toLowerCase() !== 'false');
   const disabledMcpArgs = isolateMcp
     ? readConfiguredCodexMcpServerNames(options.codexConfigPath)
@@ -171,7 +204,8 @@ export function publicCodexLaunchSpec(options: {
     : [];
   return {
     executable: command.executable,
-    args: [...command.prefixArgs, '-c', 'approval_policy="never"', ...modelArgs, ...effortArgs, ...disabledMcpArgs, ...mcpArgs, 'app-server', '--stdio']
+    args: [...command.prefixArgs, '-c', 'approval_policy="never"', ...providerArgs, ...modelArgs, ...effortArgs, ...disabledMcpArgs, ...mcpArgs, 'app-server', '--stdio'],
+    ...(env ? { env } : {})
   };
 }
 
@@ -198,6 +232,7 @@ export function readConfiguredCodexMcpServerNames(codexConfigPath?: string): rea
 }
 
 export function readLocalCodexConfigSummary(codexConfigPath?: string): {
+  readonly defaultProvider?: string;
   readonly defaultModel?: string;
   readonly defaultReasoningEffort?: string;
   readonly globalMcpServers: readonly string[];
@@ -210,6 +245,7 @@ export function readLocalCodexConfigSummary(codexConfigPath?: string): {
     return { globalMcpServers: [] };
   }
   const names = new Set<string>();
+  let defaultProvider: string | undefined;
   let defaultModel: string | undefined;
   let defaultReasoningEffort: string | undefined;
   let inTopLevel = true;
@@ -229,6 +265,11 @@ export function readLocalCodexConfigSummary(codexConfigPath?: string): {
       continue;
     }
     if (!inTopLevel) continue;
+    const providerMatch = /^model_provider\s*=\s*["']([^"'\r\n]+)["']/.exec(trimmed);
+    if (providerMatch && defaultProvider === undefined) {
+      defaultProvider = providerMatch[1];
+      continue;
+    }
     const modelMatch = /^model\s*=\s*["']([^"'\r\n]+)["']/.exec(trimmed);
     if (modelMatch && defaultModel === undefined) {
       defaultModel = modelMatch[1];
@@ -240,6 +281,7 @@ export function readLocalCodexConfigSummary(codexConfigPath?: string): {
     }
   }
   return {
+    ...(defaultProvider ? { defaultProvider } : {}),
     ...(defaultModel ? { defaultModel } : {}),
     ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
     globalMcpServers: [...names]
@@ -283,11 +325,79 @@ export function readPublicCodexInstallation(command = resolvePublicCodexCommand(
   return 'found';
 }
 
-export async function createPublicCodexConnection(launch = publicCodexLaunchSpec(), closeTimeoutMs = 3_000): Promise<PublicCodexConnection> {
-  const child = spawn(launch.executable, [...launch.args], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+export async function createPublicCodexConnection(launch: PublicCodexLaunchSpec = publicCodexLaunchSpec(), closeTimeoutMs = 3_000): Promise<PublicCodexConnection> {
+  const childEnv: NodeJS.ProcessEnv = { ...process.env };
+  delete childEnv[CUSTOM_CODEX_PROVIDER_ENV_KEY];
+  if (launch.env) Object.assign(childEnv, launch.env);
+  const child = spawn(launch.executable, [...launch.args], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: childEnv });
   // Drain without retaining or forwarding raw stderr (it can contain user data).
   child.stderr.resume();
   return createJsonLineConnection(child, closeTimeoutMs);
+}
+
+export async function testCustomCodexProviderConnection(input: {
+  readonly baseUrl: string;
+  readonly model: string;
+  readonly apiKey?: string;
+  readonly timeoutMs?: number;
+  readonly fetchImpl?: typeof fetch;
+}): Promise<{
+  readonly ok: boolean;
+  readonly status?: number;
+  readonly latencyMs: number;
+  readonly error?: string;
+}> {
+  const { url, loopback } = customProviderBaseUrl(input.baseUrl.trim());
+  const model = input.model.trim();
+  if (!model || model.length > 120 || !/^[A-Za-z0-9._:/-]+$/.test(model) || model.toLowerCase() === 'inherit') {
+    throw new Error('请填写有效的模型名');
+  }
+  const apiKey = input.apiKey?.trim();
+  if (!loopback && !apiKey) {
+    throw new Error('请填写 API Key');
+  }
+  const fetchFn = input.fetchImpl ?? fetch;
+  const startedAt = Date.now();
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    accept: 'application/json'
+  };
+  if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+  try {
+    const res = await fetchFn(`${url}/responses`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ model, input: 'ping', max_output_tokens: 16, store: false }),
+      signal: AbortSignal.timeout(input.timeoutMs ?? 15_000)
+    });
+    const latencyMs = Date.now() - startedAt;
+    if (res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      return { ok: true, status: res.status, latencyMs };
+    }
+    let detail = '';
+    try {
+      const text = (await res.text()).slice(0, 400);
+      const parsed = JSON.parse(text) as { error?: { message?: unknown }; message?: unknown };
+      const msg = typeof parsed.error?.message === 'string'
+        ? parsed.error.message
+        : typeof parsed.message === 'string'
+          ? parsed.message
+          : '';
+      if (msg) {
+        const sanitized = apiKey ? msg.split(apiKey).join('[redacted]') : msg;
+        detail = `: ${sanitized.slice(0, 180)}`;
+      }
+    } catch {
+      /* ignore non-JSON error body */
+    }
+    return { ok: false, status: res.status, latencyMs, error: `HTTP ${res.status}${detail}` };
+  } catch (error) {
+    const latencyMs = Date.now() - startedAt;
+    const raw = error instanceof Error ? error.message : '连接失败';
+    const message = /abort|timeout/i.test(raw) ? '连接超时，请检查 Base URL 与网络连通性' : raw.slice(0, 180);
+    return { ok: false, latencyMs, error: message };
+  }
 }
 
 export function publicDeveloperInstructions(kbContext?: PublicCodexKbContext): string {

@@ -31,11 +31,22 @@ export interface PublicLinkKnowledgeBaseConfig {
 }
 
 export type PublicLinkCodexReasoningEffort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'inherit';
+export type PublicLinkCodexConnectionMode = 'inherit' | 'custom';
+
+export interface PublicLinkCodexCustomProvider {
+  readonly mode: PublicLinkCodexConnectionMode;
+  /** OpenAI Responses-compatible base URL (HTTPS; HTTP allowed only for loopback). */
+  readonly baseUrl?: string;
+  /** Local-only API key; never sent to Central and never echoed back by local UI / CLI. */
+  readonly apiKey?: string;
+  readonly wireApi?: 'responses';
+}
 
 export interface PublicLinkCodexConfig {
   readonly model?: string;
   readonly reasoningEffort?: PublicLinkCodexReasoningEffort;
   readonly isolateMcpServers?: boolean;
+  readonly provider?: PublicLinkCodexCustomProvider;
 }
 
 export interface PublicLinkConfig {
@@ -173,9 +184,19 @@ export function parsePublicLinkConfig(value: unknown): PublicLinkConfig {
 
 const VALID_CODEX_REASONING_EFFORTS = new Set<PublicLinkCodexReasoningEffort>(['minimal', 'low', 'medium', 'high', 'xhigh', 'inherit']);
 
+export function customProviderBaseUrl(value: string): { readonly url: string; readonly loopback: boolean } {
+  let url: URL;
+  try { url = new URL(value); } catch { throw new Error('codex.provider.baseUrl is invalid'); }
+  const loopback = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(url.hostname);
+  if (url.username || url.password || url.search || url.hash || (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback))) {
+    throw new Error('codex.provider.baseUrl must use HTTPS; HTTP is allowed only for loopback testing');
+  }
+  return { url: value.replace(/\/+$/, ''), loopback };
+}
+
 export function parseCodexConfig(value: unknown): PublicLinkCodexConfig {
   const record = objectValue(value, 'codex');
-  assertKeys(record, ['model', 'reasoningEffort', 'isolateMcpServers'], 'codex');
+  assertKeys(record, ['model', 'reasoningEffort', 'isolateMcpServers', 'provider'], 'codex');
   let model: string | undefined;
   if (record.model !== undefined) {
     const raw = stringValue(record.model, 'codex.model');
@@ -191,10 +212,44 @@ export function parseCodexConfig(value: unknown): PublicLinkCodexConfig {
   if (record.isolateMcpServers !== undefined && typeof record.isolateMcpServers !== 'boolean') {
     throw new Error('codex.isolateMcpServers is invalid');
   }
+  let provider: PublicLinkCodexCustomProvider | undefined;
+  if (record.provider !== undefined) {
+    const p = objectValue(record.provider, 'codex.provider');
+    assertKeys(p, ['mode', 'baseUrl', 'apiKey', 'wireApi'], 'codex.provider');
+    const mode = p.mode;
+    if (mode !== 'inherit' && mode !== 'custom') throw new Error('codex.provider.mode is invalid');
+    let parsedBaseUrl: { readonly url: string; readonly loopback: boolean } | undefined;
+    if (p.baseUrl !== undefined) {
+      parsedBaseUrl = customProviderBaseUrl(stringValue(p.baseUrl, 'codex.provider.baseUrl'));
+    }
+    let apiKey: string | undefined;
+    if (p.apiKey !== undefined) {
+      const rawKey = stringValue(p.apiKey, 'codex.provider.apiKey');
+      if (rawKey.length > 4096 || /[\r\n\0]/.test(rawKey)) throw new Error('codex.provider.apiKey is invalid');
+      apiKey = rawKey;
+    }
+    let wireApi: 'responses' | undefined;
+    if (p.wireApi !== undefined) {
+      if (p.wireApi !== 'responses') throw new Error('codex.provider.wireApi is invalid');
+      wireApi = 'responses';
+    }
+    if (mode === 'custom') {
+      if (!parsedBaseUrl) throw new Error('独立自定义连接必须填写 Base URL');
+      if (!model || model.toLowerCase() === 'inherit') throw new Error('独立自定义连接必须填写模型名');
+      if (!parsedBaseUrl.loopback && !apiKey) throw new Error('独立自定义连接必须填写 API Key');
+    }
+    provider = {
+      mode,
+      ...(parsedBaseUrl ? { baseUrl: parsedBaseUrl.url } : {}),
+      ...(apiKey !== undefined ? { apiKey } : {}),
+      ...(wireApi !== undefined ? { wireApi } : {})
+    };
+  }
   return {
     ...(model !== undefined ? { model } : {}),
     ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-    ...(record.isolateMcpServers !== undefined ? { isolateMcpServers: record.isolateMcpServers } : {})
+    ...(record.isolateMcpServers !== undefined ? { isolateMcpServers: record.isolateMcpServers } : {}),
+    ...(provider !== undefined ? { provider } : {})
   };
 }
 

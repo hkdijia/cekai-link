@@ -1,6 +1,6 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
-import { readLocalCodexConfigSummary } from './codex.js';
+import { readLocalCodexConfigSummary, testCustomCodexProviderConnection } from './codex.js';
 import type { PublicLinkConfigStore } from './config.js';
 import { readPublicLinkSnapshot } from './inspect.js';
 import {
@@ -37,6 +37,7 @@ export interface StartPublicLinkLocalUiOptions {
   readonly onCodexConfigUpdated: (codex: PublicLinkCodexConfig) => Promise<{ readonly appliedImmediately: boolean }>;
   readonly onKbSynced?: (config: PublicLinkConfig) => Promise<void>;
   readonly readSnapshot?: typeof readPublicLinkSnapshot;
+  readonly testProviderConnection?: typeof testCustomCodexProviderConnection;
   readonly codexConfigPath?: string;
   /** Port override: 0 disables the UI; undefined tries DEFAULT_LOCAL_UI_PORT..+10. */
   readonly port?: number;
@@ -167,11 +168,7 @@ async function handleRequest(
         snapshot,
         workspacePath: config?.workspace?.canonicalRoot ?? null,
         recoveryTask: ctx.options.getRecoveryTask() ?? null,
-        codex: {
-          model: config?.codex?.model ?? 'inherit',
-          reasoningEffort: config?.codex?.reasoningEffort ?? 'low',
-          isolateMcpServers: config?.codex?.isolateMcpServers ?? true
-        },
+        codex: publicCodexView(config?.codex),
         codexDefaults: readLocalCodexConfigSummary(ctx.options.codexConfigPath),
         knowledgeBase: {
           ...snapshot.knowledgeBase,
@@ -204,24 +201,66 @@ async function handleRequest(
       const current = await ctx.options.configStore.load();
       if (!current) return sendJson(res, 400, { error: 'Cekai Link 尚未完成配对配置' });
       const rawModel = typeof body.model === 'string' ? body.model.trim() : '';
+      let providerInput: Record<string, unknown> | undefined;
+      if (body.provider !== undefined) {
+        if (!body.provider || typeof body.provider !== 'object' || Array.isArray(body.provider)) {
+          return sendJson(res, 400, { error: 'codex.provider is invalid' });
+        }
+        const p = body.provider as Record<string, unknown>;
+        const mode = p.mode === 'custom' ? 'custom' : p.mode === 'inherit' ? 'inherit' : undefined;
+        if (!mode) return sendJson(res, 400, { error: 'codex.provider.mode is invalid' });
+        const baseUrl = typeof p.baseUrl === 'string'
+          ? (p.baseUrl.trim() || undefined)
+          : current.codex?.provider?.baseUrl;
+        const clearApiKey = p.clearApiKey === true;
+        const providedKey = typeof p.apiKey === 'string' ? p.apiKey.trim() : '';
+        const apiKey = clearApiKey ? undefined : (providedKey || current.codex?.provider?.apiKey);
+        if (mode === 'custom' || baseUrl || apiKey) {
+          providerInput = {
+            mode,
+            ...(baseUrl ? { baseUrl } : {}),
+            ...(apiKey ? { apiKey } : {}),
+            wireApi: p.wireApi ?? 'responses'
+          };
+        }
+      } else if (current.codex?.provider) {
+        providerInput = { ...current.codex.provider };
+      }
       const parsed = parseCodexConfig({
         ...(rawModel && rawModel.toLowerCase() !== 'inherit' ? { model: rawModel } : {}),
         ...(body.reasoningEffort !== undefined ? { reasoningEffort: body.reasoningEffort } : {}),
-        ...(body.isolateMcpServers !== undefined ? { isolateMcpServers: body.isolateMcpServers } : {})
+        ...(body.isolateMcpServers !== undefined ? { isolateMcpServers: body.isolateMcpServers } : {}),
+        ...(providerInput ? { provider: providerInput } : {})
       });
       await ctx.options.configStore.save({ ...current, codex: parsed });
       const applied = await ctx.options.onCodexConfigUpdated(parsed);
       return sendJson(res, 200, {
         ok: true,
-        codex: {
-          model: parsed.model ?? 'inherit',
-          reasoningEffort: parsed.reasoningEffort ?? 'low',
-          isolateMcpServers: parsed.isolateMcpServers ?? true
-        },
+        codex: publicCodexView(parsed),
         appliedImmediately: applied.appliedImmediately
       });
     } catch (error) {
       return sendJson(res, 400, { error: error instanceof Error ? error.message : 'Codex 配置无效' });
+    }
+  }
+
+  if (pathname === '/api/local/codex-test') {
+    try {
+      const current = await ctx.options.configStore.load();
+      const baseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : '';
+      const model = typeof body.model === 'string' ? body.model.trim() : '';
+      const clearApiKey = body.clearApiKey === true;
+      const providedKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+      const apiKey = clearApiKey ? undefined : (providedKey || current?.codex?.provider?.apiKey);
+      const testFn = ctx.options.testProviderConnection ?? testCustomCodexProviderConnection;
+      const result = await testFn({
+        baseUrl,
+        model,
+        ...(apiKey ? { apiKey } : {})
+      });
+      return sendJson(res, 200, result);
+    } catch (error) {
+      return sendJson(res, 400, { ok: false, error: error instanceof Error ? error.message : '连接测试参数无效' });
     }
   }
 
@@ -297,6 +336,20 @@ async function handleRequest(
   }
 
   return sendJson(res, 404, { error: 'Not found' });
+}
+
+function publicCodexView(codex?: PublicLinkCodexConfig) {
+  return {
+    model: codex?.model ?? 'inherit',
+    reasoningEffort: codex?.reasoningEffort ?? 'low',
+    isolateMcpServers: codex?.isolateMcpServers ?? true,
+    provider: {
+      mode: codex?.provider?.mode ?? 'inherit',
+      baseUrl: codex?.provider?.baseUrl ?? '',
+      hasApiKey: Boolean(codex?.provider?.apiKey),
+      wireApi: codex?.provider?.wireApi ?? 'responses'
+    }
+  };
 }
 
 function verifyLocalPostSecurity(req: IncomingMessage, port: number, expectedToken: Buffer): boolean {

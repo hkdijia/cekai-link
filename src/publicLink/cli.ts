@@ -280,15 +280,22 @@ async function readPairingCodeFromStdin(): Promise<string> {
 
 async function runConfigCommand(cmd: PublicConfigCommand, config: ReturnType<typeof createPublicLinkConfigStore>): Promise<void> {
   const current = await config.load();
+  const formatCodex = (codex: NonNullable<typeof current>['codex']) => ({
+    model: codex?.model ?? 'inherit',
+    reasoningEffort: codex?.reasoningEffort ?? 'low',
+    isolateMcpServers: codex?.isolateMcpServers ?? true,
+    provider: {
+      mode: codex?.provider?.mode ?? 'inherit',
+      baseUrl: codex?.provider?.baseUrl ?? '',
+      hasApiKey: Boolean(codex?.provider?.apiKey),
+      wireApi: codex?.provider?.wireApi ?? 'responses'
+    }
+  });
   if (cmd.action === 'show') {
     process.stdout.write(`${JSON.stringify({
       ok: true,
       configured: Boolean(current?.codex),
-      codex: {
-        model: current?.codex?.model ?? 'inherit',
-        reasoningEffort: current?.codex?.reasoningEffort ?? 'low',
-        isolateMcpServers: current?.codex?.isolateMcpServers ?? true
-      }
+      codex: formatCodex(current?.codex)
     })}\n`);
     return;
   }
@@ -301,16 +308,13 @@ async function runConfigCommand(cmd: PublicConfigCommand, config: ReturnType<typ
       : current.codex?.reasoningEffort !== undefined ? { reasoningEffort: current.codex.reasoningEffort } : {}),
     ...(cmd.isolateMcpServers !== undefined
       ? { isolateMcpServers: cmd.isolateMcpServers }
-      : current.codex?.isolateMcpServers !== undefined ? { isolateMcpServers: current.codex.isolateMcpServers } : {})
+      : current.codex?.isolateMcpServers !== undefined ? { isolateMcpServers: current.codex.isolateMcpServers } : {}),
+    ...(current.codex?.provider ? { provider: current.codex.provider } : {})
   };
   await config.save({ ...current, codex: nextCodex });
   process.stdout.write(`${JSON.stringify({
     ok: true,
-    codex: {
-      model: nextCodex.model ?? 'inherit',
-      reasoningEffort: nextCodex.reasoningEffort ?? 'low',
-      isolateMcpServers: nextCodex.isolateMcpServers ?? true
-    },
+    codex: formatCodex(nextCodex),
     note: 'Saved. Running cekai-link service hot-reloads idle Codex automatically within 2s (no restart required).'
   })}\n`);
 }
