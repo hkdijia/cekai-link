@@ -30,6 +30,7 @@ export interface PublicLinkSnapshot {
     readonly engine: 'stopped' | 'ready' | 'busy' | 'failed' | 'unknown';
     readonly codexInstallation: 'found' | 'missing' | 'unknown';
     readonly lastFailure: PublicLinkRuntimeFailure | null;
+    readonly localUiUrl?: string;
   };
   readonly release: {
     readonly artifactMode: 'immutable' | 'missing' | 'invalid' | 'unknown';
@@ -110,7 +111,7 @@ export async function readPublicLinkSnapshot(input: {
   return {
     schemaVersion: 1, overall: next.overall,
     setup: { installation: 'installed', pairing, workspaceRegistration, conversationBinding: central?.conversationBinding ?? 'unavailable' },
-    runtime: { launcher, heartbeat, engine, codexInstallation, lastFailure },
+    runtime: { launcher, heartbeat, engine, codexInstallation, lastFailure, ...(alive && runtime?.localUiUrl ? { localUiUrl: runtime.localUiUrl } : {}) },
     release: { artifactMode: artifact.mode, artifactIntegrity: artifact.integrity, ...(artifact.revision ? { runningRevision: artifact.revision } : {}),
       ...(artifact.source ? { publicSourceRevision: artifact.source.revision, packageArtifactId: artifact.source.artifactId, compatibilityMapping: artifact.source.mapping } : {}), centralCompatibility, centralDispatchReady },
     scope: { registeredProjectCount: config?.workspace ? 1 : config ? 0 : null },

@@ -12,7 +12,7 @@ describe('public Link CLI surface', () => {
     expect(parsePublicLinkArgs(['inspect', '--json'])).toEqual({ command: 'inspect', json: true });
     expect(parsePublicLinkArgs(['setup'])).toEqual({ command: 'setup' });
     expect(parsePublicLinkArgs(['run'])).toEqual({ command: 'run' });
-    for (const action of ['install', 'start', 'status', 'stop', 'uninstall']) {
+    for (const action of ['install', 'start', 'status', 'stop', 'restart', 'uninstall']) {
       expect(parsePublicLinkArgs(['service', action])).toEqual({ command: 'service', action });
     }
     expect(parsePublicLinkArgs(['update', '1.0.1'])).toEqual({ command: 'update', update: { action: 'apply', target: '1.0.1', yes: false } });

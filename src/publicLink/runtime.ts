@@ -8,6 +8,7 @@ import { createPublicLinkConfigStore, defaultPublicLinkRuntimePath, replacePubli
 import { createPublicCodexRuntime, type PublicCodexRuntime } from './codex.js';
 import { defaultPublicLinkKbIndexPath, syncKnowledgeBaseIndex } from './kbIndex.js';
 import { startPublicKbMcpHttpServer, type PublicKbMcpHandle } from './kbMcp.js';
+import { startPublicLinkLocalUiServer, type PublicLinkLocalUiHandle } from './localUi.js';
 import { buildProtocolRuntimeIdentity, readPublicSourceRuntimeIdentity, verifyPublicSourcePackage } from './packageIdentity.js';
 import { validatePublicLinkWorkspace } from './workspace.js';
 import { assertNoPendingUpdate } from './updateState.js';
@@ -28,6 +29,7 @@ export interface PublicLinkRuntimeStatus {
   readonly sequence: number;
   readonly currentTask?: string;
   readonly lastError?: string;
+  readonly localUiUrl?: string;
   readonly updatedAt: string;
 }
 
@@ -50,6 +52,7 @@ export function createPublicLinkRuntime(input: {
   readonly validateWorkspace?: typeof validatePublicLinkWorkspace;
   readonly maintenanceMs?: number;
   readonly completionRetryDelayMs?: number;
+  readonly localUiPort?: number;
   readonly publishStatus?: (value: PublicLinkRuntimeStatus) => Promise<void>;
 } = {}): PublicLinkRuntime {
   const configStore = input.config ?? createPublicLinkConfigStore();
@@ -61,7 +64,9 @@ export function createPublicLinkRuntime(input: {
   });
   let kbMcp: PublicKbMcpHandle | undefined;
   let kbMcpConfigKey: string | undefined;
+  let localUi: PublicLinkLocalUiHandle | undefined;
   let currentCodexConfig: PublicLinkCodexConfig | undefined;
+  let activeCodexConfigKey: string | undefined;
   const codex = input.codex ?? createPublicCodexRuntime({
     kbMcpUrl: () => kbMcp?.endpoint,
     codexConfig: () => currentCodexConfig
@@ -157,7 +162,13 @@ export function createPublicLinkRuntime(input: {
 
   const publish = (): Promise<void> => {
     const value: PublicLinkRuntimeStatus = {
-      state, pid: process.pid, sequence, ...(currentTask ? { currentTask } : {}), ...(lastError ? { lastError } : {}), updatedAt: new Date().toISOString()
+      state,
+      pid: process.pid,
+      sequence,
+      ...(currentTask ? { currentTask } : {}),
+      ...(lastError ? { lastError } : {}),
+      ...(localUi ? { localUiUrl: localUi.url } : {}),
+      updatedAt: new Date().toISOString()
     };
     // Lifecycle callbacks can arrive in the same pipe chunk. Preserve snapshot
     // order and allow only one replacement at a time (Windows rename semantics).
@@ -179,6 +190,34 @@ export function createPublicLinkRuntime(input: {
     if (!config.workspace) throw new Error('Cekai Link has no registered workspace; run setup first');
     currentCodexConfig = config.codex;
     return config;
+  };
+
+  const applyCodexConfigIfChanged = async (
+    nextCodex: PublicLinkCodexConfig | undefined,
+    options: { readonly restartImmediately?: boolean } = {}
+  ): Promise<{ readonly appliedImmediately: boolean }> => {
+    currentCodexConfig = nextCodex;
+    const nextKey = JSON.stringify(nextCodex ?? {});
+    if (activeCodexConfigKey === undefined) {
+      activeCodexConfigKey = nextKey;
+      return { appliedImmediately: true };
+    }
+    if (activeCodexConfigKey === nextKey) return { appliedImmediately: true };
+    if (codex.health().activeTurn || state === 'busy') {
+      return { appliedImmediately: false };
+    }
+    activeCodexConfigKey = nextKey;
+    await codex.close().catch(() => undefined);
+    if (options.restartImmediately) {
+      await codex.start().catch(() => undefined);
+    }
+    return { appliedImmediately: true };
+  };
+
+  const closeLocalUi = async (): Promise<void> => {
+    const current = localUi;
+    localUi = undefined;
+    if (current) await current.close();
   };
 
   const closeKbMcp = async (): Promise<void> => {
@@ -291,6 +330,7 @@ export function createPublicLinkRuntime(input: {
     await publish();
     if (recoveryTask) throw new Error('Link runtime recovery required; inspect the previous task before restarting');
     await assertNoPendingUpdate(configStore.filePath);
+    await applyCodexConfigIfChanged(config.codex, { restartImmediately: false });
     state = 'running'; await publish();
     await processPendingControlCommand(config);
     const task = await api.claim(config.serverUrl, config.credential, leaseMs);
@@ -400,7 +440,39 @@ export function createPublicLinkRuntime(input: {
         stopped = false; state = 'starting'; await publish();
         try {
           const config = await loadConfig();
+          activeCodexConfigKey = JSON.stringify(config.codex ?? {});
           await ensureKbMcp(config);
+          localUi = await startPublicLinkLocalUiServer({
+            configStore,
+            runtimePath,
+            port: input.localUiPort,
+            getRuntimeStatus: () => ({
+              state,
+              pid: process.pid,
+              sequence,
+              ...(currentTask ? { currentTask } : {}),
+              ...(lastError ? { lastError } : {}),
+              ...(localUi ? { localUiUrl: localUi.url } : {}),
+              updatedAt: new Date().toISOString()
+            }),
+            getRecoveryTask: () => recoveryTask,
+            clearRecoveryTask: async () => {
+              if (codex.health().activeTurn || state === 'busy') return { cleared: false, busy: true };
+              const had = Boolean(recoveryTask || lastError);
+              recoveryTask = undefined;
+              currentTask = undefined;
+              lastError = undefined;
+              if (state === 'failed') state = 'running';
+              await publish().catch(() => undefined);
+              const latest = await configStore.load().catch(() => undefined);
+              if (latest) await heartbeat(latest).catch(() => undefined);
+              return { cleared: had };
+            },
+            getKbMcp: () => kbMcp,
+            onCodexConfigUpdated: (nextCodex) => applyCodexConfigIfChanged(nextCodex, { restartImmediately: true }),
+            onKbSynced: async (latestConfig) => { await heartbeat(latestConfig); }
+          }).catch(() => undefined);
+          await publish();
           await codex.start();
           while (!shutdown.signal.aborted && !stopped) {
             const outcome = await runOnce(shutdown.signal).catch(async (error) => {
@@ -415,13 +487,14 @@ export function createPublicLinkRuntime(input: {
           lastError = error instanceof Error ? error.message : 'public Link startup failed';
           throw error;
         } finally {
+          await closeLocalUi();
           state = 'stopped'; currentTask = recoveryTask;
           try { await publish(); } finally { await codex.close(); await closeKbMcp(); }
         }
       }, signal);
     },
-    status() { return { state, pid: process.pid, sequence, ...(currentTask ? { currentTask } : {}), ...(lastError ? { lastError } : {}), updatedAt: new Date().toISOString() }; },
-    async stop() { if (owning) { stopped = true; shutdown.abort(new Error('Link runtime stopped')); } await codex.close(); await closeKbMcp(); }
+    status() { return { state, pid: process.pid, sequence, ...(currentTask ? { currentTask } : {}), ...(lastError ? { lastError } : {}), ...(localUi ? { localUiUrl: localUi.url } : {}), updatedAt: new Date().toISOString() }; },
+    async stop() { if (owning) { stopped = true; shutdown.abort(new Error('Link runtime stopped')); } await closeLocalUi(); await codex.close(); await closeKbMcp(); }
   };
 }
 
@@ -435,7 +508,9 @@ export async function readPublicLinkRuntimeStatus(filePath = defaultPublicLinkRu
     return {
       state: state as PublicLinkRuntimeStatus['state'], pid: Number(value.pid), sequence: Number(value.sequence),
       ...(typeof value.currentTask === 'string' ? { currentTask: value.currentTask } : {}),
-      ...(typeof value.lastError === 'string' ? { lastError: value.lastError } : {}), updatedAt: value.updatedAt
+      ...(typeof value.lastError === 'string' ? { lastError: value.lastError } : {}),
+      ...(typeof value.localUiUrl === 'string' && /^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(value.localUiUrl) ? { localUiUrl: value.localUiUrl } : {}),
+      updatedAt: value.updatedAt
     };
   } catch (error) {
     if (isCode(error, 'ENOENT')) return undefined;

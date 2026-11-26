@@ -1,0 +1,358 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
+import { readLocalCodexConfigSummary } from './codex.js';
+import type { PublicLinkConfigStore } from './config.js';
+import { readPublicLinkSnapshot } from './inspect.js';
+import {
+  defaultPublicLinkKbIndexPath,
+  resolveKnowledgeBaseProjectScope,
+  searchKnowledgeBase,
+  syncKnowledgeBaseIndex
+} from './kbIndex.js';
+import type { PublicKbMcpHandle } from './kbMcp.js';
+import { renderPublicLinkLocalUiHtml } from './localUiTemplate.js';
+import { verifyPublicSourcePackage } from './packageIdentity.js';
+import { parseCodexConfig, type PublicLinkCodexConfig, type PublicLinkConfig } from './protocol.js';
+import type { PublicLinkRuntimeStatus } from './runtime.js';
+
+export const DEFAULT_LOCAL_UI_PORT = 4318;
+const MAX_PORT_FALLBACK_OFFSET = 10;
+const MAX_BODY_BYTES = 32 * 1024;
+const ALLOWED_HOST_PATTERN = /^(?:127\.0\.0\.1|localhost)(?::\d{1,5})?$/i;
+
+export interface PublicLinkLocalUiHandle {
+  readonly url: string;
+  readonly port: number;
+  readonly token: string;
+  close(): Promise<void>;
+}
+
+export interface StartPublicLinkLocalUiOptions {
+  readonly configStore: PublicLinkConfigStore;
+  readonly runtimePath: string;
+  readonly getRuntimeStatus: () => PublicLinkRuntimeStatus;
+  readonly getRecoveryTask: () => string | undefined;
+  readonly clearRecoveryTask: () => Promise<{ readonly cleared: boolean; readonly busy?: boolean }>;
+  readonly getKbMcp: () => PublicKbMcpHandle | undefined;
+  readonly onCodexConfigUpdated: (codex: PublicLinkCodexConfig) => Promise<{ readonly appliedImmediately: boolean }>;
+  readonly onKbSynced?: (config: PublicLinkConfig) => Promise<void>;
+  readonly readSnapshot?: typeof readPublicLinkSnapshot;
+  readonly codexConfigPath?: string;
+  /** Port override: 0 disables the UI; undefined tries DEFAULT_LOCAL_UI_PORT..+10. */
+  readonly port?: number;
+  /** When true (used in tests), bind ephemeral port 0 on 127.0.0.1 instead of disabling. */
+  readonly ephemeralPort?: boolean;
+}
+
+export function resolveLocalUiPortConfig(explicit?: number): { readonly disabled: boolean; readonly ports: readonly number[] } {
+  if (explicit !== undefined) {
+    if (explicit === 0) return { disabled: true, ports: [] };
+    return { disabled: false, ports: [explicit] };
+  }
+  const raw = process.env.CEKAI_LINK_UI_PORT?.trim();
+  if (raw !== undefined && raw !== '') {
+    if (raw === '0' || raw.toLowerCase() === 'false' || raw.toLowerCase() === 'off') {
+      return { disabled: true, ports: [] };
+    }
+    const parsed = Number(raw);
+    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
+      return { disabled: false, ports: [parsed] };
+    }
+  }
+  return {
+    disabled: false,
+    ports: Array.from({ length: MAX_PORT_FALLBACK_OFFSET + 1 }, (_, offset) => DEFAULT_LOCAL_UI_PORT + offset)
+  };
+}
+
+export async function startPublicLinkLocalUiServer(
+  options: StartPublicLinkLocalUiOptions
+): Promise<PublicLinkLocalUiHandle | undefined> {
+  const token = randomBytes(16).toString('hex');
+  const html = renderPublicLinkLocalUiHtml(token);
+  const tokenBuffer = Buffer.from(token, 'utf8');
+  const readSnapshot = options.readSnapshot ?? readPublicLinkSnapshot;
+
+  let boundPort = 0;
+  const server = createServer((req, res) => {
+    void handleRequest(req, res, {
+      options,
+      html,
+      tokenBuffer,
+      getPort: () => boundPort,
+      readSnapshot
+    });
+  });
+
+  const candidatePorts = options.ephemeralPort ? [0] : resolveLocalUiPortConfig(options.port).ports;
+  if (candidatePorts.length === 0) return undefined;
+
+  let listening = false;
+  for (const candidate of candidatePorts) {
+    const ok = await tryListenLoopback(server, candidate);
+    if (ok) {
+      listening = true;
+      break;
+    }
+  }
+  if (!listening) return undefined;
+
+  const address = server.address();
+  if (!address || typeof address === 'string') {
+    await closeServer(server);
+    return undefined;
+  }
+  boundPort = address.port;
+  const url = `http://127.0.0.1:${boundPort}`;
+  return {
+    url,
+    port: boundPort,
+    token,
+    close: () => closeServer(server)
+  };
+}
+
+async function handleRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: {
+    readonly options: StartPublicLinkLocalUiOptions;
+    readonly html: string;
+    readonly tokenBuffer: Buffer;
+    readonly getPort: () => number;
+    readonly readSnapshot: typeof readPublicLinkSnapshot;
+  }
+): Promise<void> {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+
+  const host = req.headers.host ?? '';
+  if (!ALLOWED_HOST_PATTERN.test(host)) {
+    return sendJson(res, 403, { error: 'Forbidden host header' });
+  }
+
+  const method = (req.method ?? 'GET').toUpperCase();
+  const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+
+  if (method === 'GET' && pathname === '/') {
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'"
+    );
+    res.end(ctx.html);
+    return;
+  }
+
+  if (method === 'GET' && pathname === '/api/local/state') {
+    try {
+      const config = await ctx.options.configStore.load();
+      const snapshot = await ctx.readSnapshot({
+        configPath: ctx.options.configStore.filePath,
+        runtimePath: ctx.options.runtimePath
+      });
+      let packageVersion: string | undefined;
+      const sourceRoot = process.env.CEKAI_LINK_SOURCE_PACKAGE_ROOT;
+      if (sourceRoot) {
+        try { packageVersion = verifyPublicSourcePackage(sourceRoot).packageVersion; } catch { /* ignore */ }
+      }
+      const runtime = ctx.options.getRuntimeStatus();
+      return sendJson(res, 200, {
+        ok: true,
+        localUiUrl: `http://127.0.0.1:${ctx.getPort()}`,
+        ...(packageVersion ? { packageVersion } : {}),
+        runtime,
+        snapshot,
+        workspacePath: config?.workspace?.canonicalRoot ?? null,
+        recoveryTask: ctx.options.getRecoveryTask() ?? null,
+        codex: {
+          model: config?.codex?.model ?? 'inherit',
+          reasoningEffort: config?.codex?.reasoningEffort ?? 'low',
+          isolateMcpServers: config?.codex?.isolateMcpServers ?? true
+        },
+        codexDefaults: readLocalCodexConfigSummary(ctx.options.codexConfigPath),
+        knowledgeBase: {
+          ...snapshot.knowledgeBase,
+          canonicalRoot: config?.knowledgeBase?.canonicalRoot ?? null,
+          projectScope: config?.knowledgeBase?.projectScope ?? null
+        }
+      });
+    } catch {
+      return sendJson(res, 500, { error: 'Failed to read local Link state' });
+    }
+  }
+
+  if (method !== 'POST') {
+    return sendJson(res, 404, { error: 'Not found' });
+  }
+
+  if (!verifyLocalPostSecurity(req, ctx.getPort(), ctx.tokenBuffer)) {
+    return sendJson(res, 403, { error: 'Forbidden cross-origin or missing local token' });
+  }
+
+  let body: Record<string, unknown>;
+  try {
+    body = await readJsonBody(req);
+  } catch (error) {
+    return sendJson(res, 400, { error: error instanceof Error ? error.message : 'Invalid JSON body' });
+  }
+
+  if (pathname === '/api/local/codex-config') {
+    try {
+      const current = await ctx.options.configStore.load();
+      if (!current) return sendJson(res, 400, { error: 'Cekai Link 尚未完成配对配置' });
+      const rawModel = typeof body.model === 'string' ? body.model.trim() : '';
+      const parsed = parseCodexConfig({
+        ...(rawModel && rawModel.toLowerCase() !== 'inherit' ? { model: rawModel } : {}),
+        ...(body.reasoningEffort !== undefined ? { reasoningEffort: body.reasoningEffort } : {}),
+        ...(body.isolateMcpServers !== undefined ? { isolateMcpServers: body.isolateMcpServers } : {})
+      });
+      await ctx.options.configStore.save({ ...current, codex: parsed });
+      const applied = await ctx.options.onCodexConfigUpdated(parsed);
+      return sendJson(res, 200, {
+        ok: true,
+        codex: {
+          model: parsed.model ?? 'inherit',
+          reasoningEffort: parsed.reasoningEffort ?? 'low',
+          isolateMcpServers: parsed.isolateMcpServers ?? true
+        },
+        appliedImmediately: applied.appliedImmediately
+      });
+    } catch (error) {
+      return sendJson(res, 400, { error: error instanceof Error ? error.message : 'Codex 配置无效' });
+    }
+  }
+
+  if (pathname === '/api/local/kb/sync') {
+    const mode = body.mode === 'full' ? 'full' : 'incremental';
+    try {
+      const current = await ctx.options.configStore.load();
+      if (!current?.knowledgeBase) return sendJson(res, 400, { error: '尚未挂载本地知识库' });
+      const kbMcp = ctx.options.getKbMcp();
+      const result = kbMcp
+        ? await kbMcp.sync(mode)
+        : await syncKnowledgeBaseIndex({
+            config: current.knowledgeBase,
+            indexPath: defaultPublicLinkKbIndexPath(ctx.options.configStore.filePath),
+            mode
+          });
+      await ctx.options.onKbSynced?.(current).catch(() => undefined);
+      return sendJson(res, 200, {
+        ok: true,
+        mode: result.mode,
+        docCount: result.index.stats.docCount,
+        activeDocCount: result.index.stats.activeDocCount,
+        chunkCount: result.index.stats.chunkCount,
+        added: result.added,
+        updated: result.updated,
+        removed: result.removed,
+        unchanged: result.unchanged,
+        durationMs: result.durationMs,
+        indexedAt: result.index.indexedAt
+      });
+    } catch (error) {
+      return sendJson(res, 500, { error: error instanceof Error ? error.message : '知识库同步失败' });
+    }
+  }
+
+  if (pathname === '/api/local/kb/search') {
+    const query = typeof body.query === 'string' ? body.query.trim() : '';
+    if (!query) return sendJson(res, 400, { error: '请输入检索关键词' });
+    const limit = typeof body.limit === 'number' && Number.isInteger(body.limit)
+      ? Math.min(12, Math.max(1, body.limit))
+      : 6;
+    try {
+      const current = await ctx.options.configStore.load();
+      if (!current?.knowledgeBase) return sendJson(res, 400, { error: '尚未挂载本地知识库' });
+      const kbMcp = ctx.options.getKbMcp();
+      const index = kbMcp
+        ? await kbMcp.ensureFresh()
+        : (await syncKnowledgeBaseIndex({
+            config: current.knowledgeBase,
+            indexPath: defaultPublicLinkKbIndexPath(ctx.options.configStore.filePath),
+            mode: 'incremental'
+          })).index;
+      const scope = resolveKnowledgeBaseProjectScope({
+        index,
+        workspaceRoot: current.workspace?.canonicalRoot,
+        configuredScope: current.knowledgeBase.projectScope
+      }).scope;
+      const hits = searchKnowledgeBase(index, {
+        query,
+        ...(scope ? { scope } : {}),
+        limit
+      });
+      return sendJson(res, 200, { ok: true, hits });
+    } catch (error) {
+      return sendJson(res, 500, { error: error instanceof Error ? error.message : '知识库检索失败' });
+    }
+  }
+
+  if (pathname === '/api/local/recovery/clear') {
+    const result = await ctx.options.clearRecoveryTask();
+    if (result.busy) return sendJson(res, 409, { error: '当前存在正在执行的问答任务，暂不可清除恢复锁' });
+    return sendJson(res, 200, { ok: true, cleared: result.cleared });
+  }
+
+  return sendJson(res, 404, { error: 'Not found' });
+}
+
+function verifyLocalPostSecurity(req: IncomingMessage, port: number, expectedToken: Buffer): boolean {
+  const origin = req.headers.origin;
+  const allowedOrigins = new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`]);
+  if (!origin || !allowedOrigins.has(origin)) return false;
+  const fetchSite = req.headers['sec-fetch-site'];
+  if (fetchSite && fetchSite !== 'same-origin') return false;
+  const provided = req.headers['x-cekai-local-token'];
+  if (typeof provided !== 'string') return false;
+  const actual = Buffer.from(provided, 'utf8');
+  return actual.length === expectedToken.length && timingSafeEqual(actual, expectedToken);
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.byteLength;
+    if (total > MAX_BODY_BYTES) throw new Error('Request body too large');
+    chunks.push(buf);
+  }
+  const text = Buffer.concat(chunks).toString('utf8').trim();
+  if (!text) return {};
+  const parsed = JSON.parse(text) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Request body must be a JSON object');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function sendJson(res: ServerResponse, statusCode: number, payload: unknown): void {
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.end(`${JSON.stringify(payload)}\n`);
+}
+
+function tryListenLoopback(server: HttpServer, port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const onError = () => {
+      server.removeListener('listening', onListening);
+      resolve(false);
+    };
+    const onListening = () => {
+      server.removeListener('error', onError);
+      resolve(true);
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, '127.0.0.1');
+  });
+}
+
+function closeServer(server: HttpServer): Promise<void> {
+  return new Promise((resolve) => {
+    server.close(() => resolve());
+  });
+}

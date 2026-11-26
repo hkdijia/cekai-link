@@ -6,7 +6,7 @@ import { PUBLIC_LINK_PROTOCOL_VERSION, digestValue, objectValue, type PublicLink
 
 export const SOURCE_PACKAGE_FILES = [
   'README.md', 'bin/cekai-link-source.cjs', 'package.json',
-  ...['api', 'cli', 'codex', 'compatibility', 'config', 'inspect', 'kbIndex', 'kbMcp', 'observation', 'packageIdentity', 'protocol', 'runtime', 'service', 'serviceFiles', 'setup', 'update', 'updatePackage', 'updateState', 'workspace']
+  ...['api', 'cli', 'codex', 'compatibility', 'config', 'inspect', 'kbIndex', 'kbMcp', 'localUi', 'localUiTemplate', 'observation', 'packageIdentity', 'protocol', 'runtime', 'service', 'serviceFiles', 'setup', 'update', 'updatePackage', 'updateState', 'workspace']
     .map((name) => `dist/publicLink/${name}.js`),
   'dist/adapters/publicLinkService/native.js'
 ].sort();
@@ -38,11 +38,12 @@ export function verifyPublicSourcePackage(root: string, options: { readonly allo
   exactKeys(value, ['schemaVersion', 'kind', 'packageVersion', 'publicSourceRevision', 'sourceDigest', 'treeDigest', 'packageArtifactId', 'files']);
   // Deployment-side inspection must retain the exact pre-bootstrap format-4
   // inventory. Client startup/build stays strict to the current inventory.
-  const beforeKb = currentFiles.filter(file => !['dist/publicLink/kbIndex.js', 'dist/publicLink/kbMcp.js'].includes(file));
+  const beforeLocalUi = currentFiles.filter(file => !['dist/publicLink/localUi.js', 'dist/publicLink/localUiTemplate.js'].includes(file));
+  const beforeKb = beforeLocalUi.filter(file => !['dist/publicLink/kbIndex.js', 'dist/publicLink/kbMcp.js'].includes(file));
   const beforeObservation = beforeKb.filter(file => file !== 'dist/publicLink/observation.js');
   const beforeUpdate = beforeObservation.filter(file => !['dist/publicLink/update.js', 'dist/publicLink/updatePackage.js', 'dist/publicLink/updateState.js'].includes(file));
   const beforeService = beforeUpdate.filter(file => !['dist/publicLink/service.js', 'dist/publicLink/serviceFiles.js', 'dist/adapters/publicLinkService/native.js'].includes(file));
-  const previousInventories = [beforeKb, beforeObservation, beforeUpdate, beforeService, beforeService.filter(file => file !== 'dist/publicLink/compatibility.js')];
+  const previousInventories = [beforeLocalUi, beforeKb, beforeObservation, beforeUpdate, beforeService, beforeService.filter(file => file !== 'dist/publicLink/compatibility.js')];
   const previous = options.allowPreviousInventory ? previousInventories.find(files => JSON.stringify(value.files) === JSON.stringify(files)) : undefined;
   const files = previous ?? currentFiles;
   if (value.schemaVersion !== 1 || value.kind !== 'public-link-source-build'

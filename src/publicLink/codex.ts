@@ -194,26 +194,56 @@ function resolvePublicCodexReasoningEffort(explicit?: PublicCodexReasoningEffort
  * without reading values/secrets or crashing on hosts where those servers are absent.
  */
 export function readConfiguredCodexMcpServerNames(codexConfigPath?: string): readonly string[] {
+  return readLocalCodexConfigSummary(codexConfigPath).globalMcpServers;
+}
+
+export function readLocalCodexConfigSummary(codexConfigPath?: string): {
+  readonly defaultModel?: string;
+  readonly defaultReasoningEffort?: string;
+  readonly globalMcpServers: readonly string[];
+} {
   const filePath = codexConfigPath ?? path.join(process.env.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex'), 'config.toml');
   let raw: string;
   try {
     raw = readFileSync(filePath, 'utf8');
   } catch {
-    return [];
+    return { globalMcpServers: [] };
   }
   const names = new Set<string>();
+  let defaultModel: string | undefined;
+  let defaultReasoningEffort: string | undefined;
+  let inTopLevel = true;
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
-    if (!trimmed.startsWith('[') || trimmed.startsWith('[[')) continue;
-    const end = trimmed.indexOf(']');
-    if (end <= 1) continue;
-    const header = trimmed.slice(1, end).trim();
-    if (!header.startsWith('mcp_servers.')) continue;
-    const rest = header.slice('mcp_servers.'.length).trim();
-    const parsed = parseSingleTomlSegment(rest);
-    if (parsed) names.add(parsed);
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (trimmed.startsWith('[')) {
+      inTopLevel = false;
+      if (trimmed.startsWith('[[')) continue;
+      const end = trimmed.indexOf(']');
+      if (end <= 1) continue;
+      const header = trimmed.slice(1, end).trim();
+      if (!header.startsWith('mcp_servers.')) continue;
+      const rest = header.slice('mcp_servers.'.length).trim();
+      const parsed = parseSingleTomlSegment(rest);
+      if (parsed) names.add(parsed);
+      continue;
+    }
+    if (!inTopLevel) continue;
+    const modelMatch = /^model\s*=\s*["']([^"'\r\n]+)["']/.exec(trimmed);
+    if (modelMatch && defaultModel === undefined) {
+      defaultModel = modelMatch[1];
+      continue;
+    }
+    const effortMatch = /^model_reasoning_effort\s*=\s*["']([^"'\r\n]+)["']/.exec(trimmed);
+    if (effortMatch && defaultReasoningEffort === undefined) {
+      defaultReasoningEffort = effortMatch[1];
+    }
   }
-  return [...names];
+  return {
+    ...(defaultModel ? { defaultModel } : {}),
+    ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+    globalMcpServers: [...names]
+  };
 }
 
 function parseSingleTomlSegment(value: string): string | undefined {

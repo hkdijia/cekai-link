@@ -12,7 +12,7 @@ import { readServiceOwner, readServiceRecord, serviceOwnerPath, serviceRecordPat
 import { assertNoPendingUpdate, readUpdateState } from './updateState.js';
 import { createPublicLinkApi } from './api.js';
 
-export type PublicLinkServiceAction = 'install' | 'start' | 'stop' | 'uninstall' | 'status';
+export type PublicLinkServiceAction = 'install' | 'start' | 'stop' | 'restart' | 'uninstall' | 'status';
 interface ServiceContext {
   readonly configPath?: string;
   readonly runtimePath?: string;
@@ -36,6 +36,10 @@ export async function operatePublicLinkService(action: PublicLinkServiceAction, 
     const status = await read();
     const snapshot = await readPublicLinkSnapshot({ configPath, runtimePath: (await readServiceRecord(configPath))?.runtimePath ?? input.runtimePath });
     return { ...status, runtime: snapshot.runtime, nextAction: snapshot.nextAction };
+  }
+  if (action === 'restart') {
+    await operatePublicLinkService('stop', input);
+    return operatePublicLinkService('start', input);
   }
   await assertNoPendingUpdate(configPath);
   return withServiceLock(configPath, async () => {

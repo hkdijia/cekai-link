@@ -1,0 +1,193 @@
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createPublicLinkConfigStore } from './config.js';
+import { validatePublicLinkKnowledgeBase } from './kbIndex.js';
+import { startPublicLinkLocalUiServer, type PublicLinkLocalUiHandle } from './localUi.js';
+import type { PublicLinkConfig } from './protocol.js';
+
+const roots: string[] = [];
+const handles: PublicLinkLocalUiHandle[] = [];
+
+afterEach(async () => {
+  await Promise.all(handles.splice(0).map((h) => h.close()));
+  await Promise.all(roots.splice(0).map((r) => rm(r, { recursive: true, force: true })));
+});
+
+describe('public Link local loopback UI server', () => {
+  it('serves HTML & non-secret state, enforces Host/Origin/token CSRF protection, hot-reloads Codex config, and syncs/searches KB', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'cekai-local-ui-'));
+    roots.push(root);
+    const vaultRoot = path.join(root, 'cekai-doc');
+    await mkdir(path.join(vaultRoot, '10-项目/门店经营助手'), { recursive: true });
+    await writeFile(
+      path.join(vaultRoot, '10-项目/门店经营助手/项目入口.md'),
+      '---\ntitle: 门店经营助手入口\nstatus: active\nscope: store-assistant\n---\n# 客户群体\n面向重视老客复购的实体门店老板。\n',
+      'utf8'
+    );
+    const codexCfg = path.join(root, 'codex-config.toml');
+    await writeFile(
+      codexCfg,
+      'model = "gpt-6.1-sol"\nmodel_reasoning_effort = "xhigh"\n[mcp_servers.computer-use]\ncommand = "demo"\n[mcp_servers.node_repl]\ncommand = "demo"\n',
+      'utf8'
+    );
+
+    const kb = await validatePublicLinkKnowledgeBase(vaultRoot);
+    const configPath = path.join(root, 'config.json');
+    const runtimePath = path.join(root, 'runtime.json');
+    const configStore = createPublicLinkConfigStore(configPath);
+    const savedConfig: PublicLinkConfig = {
+      version: 1,
+      serverUrl: 'https://central.example.test',
+      credential: 'super-secret-bearer-token-do-not-leak',
+      workerId: 'worker_1',
+      deviceId: 'device_1',
+      deviceName: 'local-mac',
+      workspace: {
+        replicaId: 'replica_1',
+        projectId: 'project_1',
+        workspaceId: 'workspace_1',
+        rootIdentity: `sha256:${createHash('sha256').update('ws').digest('hex')}`,
+        rootDigest: 'digest',
+        canonicalRoot: root,
+        os: 'macos',
+        workspaceKind: 'folder'
+      },
+      knowledgeBase: kb
+    };
+    await configStore.save(savedConfig);
+
+    const onCodexConfigUpdated = vi.fn(async () => ({ appliedImmediately: true }));
+    const onKbSynced = vi.fn(async () => undefined);
+    let recoveryTask: string | undefined = 'task-stuck-1';
+    const clearRecoveryTask = vi.fn(async () => {
+      const had = Boolean(recoveryTask);
+      recoveryTask = undefined;
+      return { cleared: had };
+    });
+
+    const handle = await startPublicLinkLocalUiServer({
+      configStore,
+      runtimePath,
+      ephemeralPort: true,
+      codexConfigPath: codexCfg,
+      getRuntimeStatus: () => ({
+        state: 'running',
+        pid: process.pid,
+        sequence: 42,
+        updatedAt: new Date().toISOString()
+      }),
+      getRecoveryTask: () => recoveryTask,
+      clearRecoveryTask,
+      getKbMcp: () => undefined,
+      onCodexConfigUpdated,
+      onKbSynced,
+      readSnapshot: async () => ({
+        schemaVersion: 1,
+        overall: 'ready',
+        setup: { installation: 'installed', pairing: 'paired', workspaceRegistration: 'registered', conversationBinding: 'active' },
+        runtime: { launcher: 'running', heartbeat: 'fresh', engine: 'ready', codexInstallation: 'found', lastFailure: null },
+        release: { artifactMode: 'immutable', artifactIntegrity: 'verified', centralCompatibility: 'accepted', centralDispatchReady: true },
+        scope: { registeredProjectCount: 1 },
+        sources: { localConfiguration: 'available', central: 'available' },
+        lifecycle: { service: 'enabled', update: 'none' },
+        knowledgeBase: { configured: true, name: kb.name, status: 'ready', docCount: 1, activeDocCount: 1, chunkCount: 1 },
+        nextAction: { code: 'ask-project-question', label: 'Ask', reason: 'Ready' }
+      })
+    });
+    expect(handle).toBeDefined();
+    handles.push(handle!);
+
+    // 1. GET / serves strict CSP HTML without exposing credential
+    const page = await fetch(`${handle!.url}/`);
+    expect(page.status).toBe(200);
+    expect(page.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+    const html = await page.text();
+    expect(html).toContain('Cekai Link 本机面板');
+    expect(html).not.toContain('super-secret-bearer-token');
+
+    // 2. GET /api/local/state returns non-secret summary including ~/.codex/config.toml defaults
+    const stateRes = await fetch(`${handle!.url}/api/local/state`);
+    expect(stateRes.status).toBe(200);
+    const stateText = await stateRes.text();
+    expect(stateText).not.toContain('super-secret-bearer-token');
+    const state = JSON.parse(stateText);
+    expect(state.codexDefaults).toEqual({
+      defaultModel: 'gpt-6.1-sol',
+      defaultReasoningEffort: 'xhigh',
+      globalMcpServers: ['computer-use', 'node_repl']
+    });
+    expect(state.recoveryTask).toBe('task-stuck-1');
+
+    // 3. Cross-origin or missing-token POST must be rejected 403
+    const badOrigin = await fetch(`${handle!.url}/api/local/codex-config`, {
+      method: 'POST',
+      headers: { origin: 'https://evil.example', 'x-cekai-local-token': handle!.token, 'content-type': 'application/json' },
+      body: JSON.stringify({ reasoningEffort: 'low' })
+    });
+    expect(badOrigin.status).toBe(403);
+
+    const badToken = await fetch(`${handle!.url}/api/local/codex-config`, {
+      method: 'POST',
+      headers: { origin: handle!.url, 'x-cekai-local-token': 'wrong', 'content-type': 'application/json' },
+      body: JSON.stringify({ reasoningEffort: 'low' })
+    });
+    expect(badToken.status).toBe(403);
+
+    // 4. Valid POST /api/local/codex-config persists to config.json and triggers hot-reload
+    const headers = { origin: handle!.url, 'x-cekai-local-token': handle!.token, 'content-type': 'application/json' };
+    const saveRes = await fetch(`${handle!.url}/api/local/codex-config`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ model: 'gpt-5-mini', reasoningEffort: 'medium', isolateMcpServers: true })
+    });
+    expect(saveRes.status).toBe(200);
+    expect(await saveRes.json()).toMatchObject({
+      ok: true,
+      appliedImmediately: true,
+      codex: { model: 'gpt-5-mini', reasoningEffort: 'medium', isolateMcpServers: true }
+    });
+    expect(onCodexConfigUpdated).toHaveBeenCalledWith({
+      model: 'gpt-5-mini',
+      reasoningEffort: 'medium',
+      isolateMcpServers: true
+    });
+    expect((await configStore.load())?.codex).toEqual({
+      model: 'gpt-5-mini',
+      reasoningEffort: 'medium',
+      isolateMcpServers: true
+    });
+
+    // 5. KB sync & local search
+    const syncRes = await fetch(`${handle!.url}/api/local/kb/sync`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ mode: 'full' })
+    });
+    expect(syncRes.status).toBe(200);
+    expect(await syncRes.json()).toMatchObject({ ok: true, docCount: 1, activeDocCount: 1 });
+    expect(onKbSynced).toHaveBeenCalledOnce();
+
+    const searchRes = await fetch(`${handle!.url}/api/local/kb/search`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ query: '实体门店老板' })
+    });
+    expect(searchRes.status).toBe(200);
+    const searchJson = await searchRes.json();
+    expect(searchJson.ok).toBe(true);
+    expect(searchJson.hits.length).toBeGreaterThan(0);
+
+    // 6. Clear stuck recoveryTask
+    const clearRes = await fetch(`${handle!.url}/api/local/recovery/clear`, {
+      method: 'POST',
+      headers,
+      body: '{}'
+    });
+    expect(clearRes.status).toBe(200);
+    expect(await clearRes.json()).toEqual({ ok: true, cleared: true });
+    expect(clearRecoveryTask).toHaveBeenCalledOnce();
+  });
+});

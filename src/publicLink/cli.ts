@@ -49,7 +49,7 @@ export type PublicLinkCommand =
   | { readonly command: 'service-host'; readonly configPath: string }
   | { readonly command: 'run' };
 
-const usage = 'Usage: cekai-link setup | run | inspect [--json] | config <show|set> | kb <set|sync|status|search|unset|mcp> | service <install|start|status|stop|uninstall> | --help | --version\n运行 cekai-link --help 查看全部命令和首次接入步骤。';
+const usage = 'Usage: cekai-link setup | run | inspect [--json] | config <show|set> | kb <set|sync|status|search|unset|mcp> | service <install|start|status|stop|restart|uninstall> | --help | --version\n运行 cekai-link --help 查看全部命令和首次接入步骤。';
 const help = [
   'Cekai Link — 本机工作区只读问答', '',
   '常用命令：',
@@ -65,7 +65,7 @@ const help = [
   '  cekai-link kb unset          取消知识库挂载并清理本地索引缓存（不改动原文档）',
   '  cekai-link kb mcp [--path <dir>]  以标准 stdio 模式提供只读 cekai-kb MCP 服务',
   '  cekai-link service install  可选：后台运行并在当前用户登录后启动；先正常停止前台 run',
-  '  cekai-link service status   查看用户级服务；start / stop / uninstall 用于启停或移除',
+  '  cekai-link service status   查看用户级服务；start / stop / restart / uninstall 用于启停、重启或移除',
   '  cekai-link update <version>  确认后升级到指定精确版本；可传可信原tar绝对路径',
   '  cekai-link update status    升级状态；resume 续接 / rollback 请求恢复保留版本',
   '  cekai-link --version         查看安装包版本和源码身份',
@@ -96,7 +96,7 @@ export function parsePublicLinkArgs(argv: readonly string[]): PublicLinkCommand 
     if (target === 'resume' || target === 'rollback') return { command: 'update', update: { action: target, yes: argv.length === 3 } };
     if (target !== 'status' && (path.isAbsolute(target) || /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(target))) return { command: 'update', update: { action: 'apply', target, yes: argv.length === 3 } };
   }
-  if (argv[0] === 'service' && argv.length === 2 && ['install', 'start', 'status', 'stop', 'uninstall'].includes(argv[1]!)) return { command: 'service', action: argv[1] as PublicLinkServiceAction };
+  if (argv[0] === 'service' && argv.length === 2 && ['install', 'start', 'status', 'stop', 'restart', 'uninstall'].includes(argv[1]!)) return { command: 'service', action: argv[1] as PublicLinkServiceAction };
   if (argv[0] === 'service' && argv[1] === 'host' && argv[2] === '--config' && argv.length === 4 && path.isAbsolute(argv[3]!)) return { command: 'service-host', configPath: path.resolve(argv[3]!) };
   if (argv[0] === 'pair' && argv[1] === '--server' && (argv.length === 3 || (argv.length === 4 && argv[3] === '--code-stdin'))) {
     return { command: 'pair', stdinCode: argv.length === 4, serverUrl: httpsServerUrl(argv[2]) };
@@ -311,7 +311,7 @@ async function runConfigCommand(cmd: PublicConfigCommand, config: ReturnType<typ
       reasoningEffort: nextCodex.reasoningEffort ?? 'low',
       isolateMcpServers: nextCodex.isolateMcpServers ?? true
     },
-    note: 'Restart cekai-link service (service stop && service start) to apply new Codex settings.'
+    note: 'Saved. Running cekai-link service hot-reloads idle Codex automatically within 2s (no restart required).'
   })}\n`);
 }
 
@@ -433,6 +433,7 @@ function formatSnapshot(snapshot: Awaited<ReturnType<typeof readPublicLinkSnapsh
     `会话绑定：${snapshot.setup.conversationBinding}`,
     kbLine,
     `运行：${snapshot.runtime.launcher} / 引擎 ${snapshot.runtime.engine}`,
+    ...(snapshot.runtime.localUiUrl ? [`本机面板：${snapshot.runtime.localUiUrl}`] : []),
     `版本：${snapshot.release.publicSourceRevision ?? snapshot.release.runningRevision ?? '不可用'} / artifact ${snapshot.release.artifactIntegrity}`,
     `Central：${snapshot.release.centralCompatibility}`,
     `下一步：${snapshot.nextAction.label}`,

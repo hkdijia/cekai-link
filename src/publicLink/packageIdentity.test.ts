@@ -42,9 +42,15 @@ async function refreshIdentity(root: string, files = publicSourcePackageFiles(ro
 describe('independent public source identity', () => {
   it('retains the exact previous format for inspection without weakening current client startup or content checks', async () => {
     const { root } = await fixture();
+    const localUiModules = ['dist/publicLink/localUi.js', 'dist/publicLink/localUiTemplate.js'];
+    for (const file of localUiModules) await rm(path.join(root, file));
+    const beforeLocalUi = SOURCE_PACKAGE_FILES.filter(file => !localUiModules.includes(file));
+    await refreshIdentity(root, beforeLocalUi);
+    expect(verifyPublicSourcePackage(root, { allowPreviousInventory: true }).files).toEqual(beforeLocalUi);
+    expect(() => verifyPublicSourcePackage(root)).toThrow('identity is invalid');
     const kbModules = ['dist/publicLink/kbIndex.js', 'dist/publicLink/kbMcp.js'];
     for (const file of kbModules) await rm(path.join(root, file));
-    const beforeKb = SOURCE_PACKAGE_FILES.filter(file => !kbModules.includes(file));
+    const beforeKb = beforeLocalUi.filter(file => !kbModules.includes(file));
     await refreshIdentity(root, beforeKb);
     expect(verifyPublicSourcePackage(root, { allowPreviousInventory: true }).files).toEqual(beforeKb);
     expect(() => verifyPublicSourcePackage(root)).toThrow('identity is invalid');
