@@ -1,6 +1,6 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
-import { readLocalCodexConfigSummary, testCustomCodexProviderConnection } from './codex.js';
+import { readLocalCodexConfigSummary, testCustomCodexProviderConnection, type PublicCodexRuntime } from './codex.js';
 import type { PublicLinkConfigStore } from './config.js';
 import { readPublicLinkSnapshot } from './inspect.js';
 import {
@@ -12,12 +12,13 @@ import {
 import type { PublicKbMcpHandle } from './kbMcp.js';
 import { renderPublicLinkLocalUiHtml } from './localUiTemplate.js';
 import { verifyPublicSourcePackage } from './packageIdentity.js';
-import { parseCodexConfig, type PublicLinkCodexConfig, type PublicLinkConfig } from './protocol.js';
+import { customProviderBaseUrl, parseCodexConfig, type PublicLinkCodexConfig, type PublicLinkConfig } from './protocol.js';
 import type { PublicLinkRuntimeStatus } from './runtime.js';
 
 export const DEFAULT_LOCAL_UI_PORT = 4318;
 const MAX_PORT_FALLBACK_OFFSET = 10;
 const MAX_BODY_BYTES = 32 * 1024;
+const SNAPSHOT_CACHE_TTL_MS = 10_000;
 const ALLOWED_HOST_PATTERN = /^(?:127\.0\.0\.1|localhost)(?::\d{1,5})?$/i;
 
 export interface PublicLinkLocalUiHandle {
@@ -31,12 +32,17 @@ export interface StartPublicLinkLocalUiOptions {
   readonly configStore: PublicLinkConfigStore;
   readonly runtimePath: string;
   readonly getRuntimeStatus: () => PublicLinkRuntimeStatus;
+  readonly getCodexHealth?: () => ReturnType<PublicCodexRuntime['health']>;
   readonly getRecoveryTask: () => string | undefined;
   readonly clearRecoveryTask: () => Promise<{ readonly cleared: boolean; readonly busy?: boolean }>;
   readonly getKbMcp: () => PublicKbMcpHandle | undefined;
-  readonly onCodexConfigUpdated: (codex: PublicLinkCodexConfig) => Promise<{ readonly appliedImmediately: boolean }>;
+  readonly onCodexConfigUpdated: (codex: PublicLinkCodexConfig) => Promise<{
+    readonly appliedImmediately: boolean;
+    readonly restartError?: string;
+  }>;
   readonly onKbSynced?: (config: PublicLinkConfig) => Promise<void>;
   readonly readSnapshot?: typeof readPublicLinkSnapshot;
+  readonly snapshotCacheTtlMs?: number;
   readonly testProviderConnection?: typeof testCustomCodexProviderConnection;
   readonly codexConfigPath?: string;
   /** Port override: 0 disables the UI; undefined tries DEFAULT_LOCAL_UI_PORT..+10. */
@@ -72,7 +78,44 @@ export async function startPublicLinkLocalUiServer(
   const token = randomBytes(16).toString('hex');
   const html = renderPublicLinkLocalUiHtml(token);
   const tokenBuffer = Buffer.from(token, 'utf8');
-  const readSnapshot = options.readSnapshot ?? readPublicLinkSnapshot;
+  const rawReadSnapshot = options.readSnapshot ?? readPublicLinkSnapshot;
+  const snapshotCacheTtlMs = options.snapshotCacheTtlMs ?? SNAPSHOT_CACHE_TTL_MS;
+  let cachedSnapshot: {
+    readonly value: Awaited<ReturnType<typeof readPublicLinkSnapshot>>;
+    readonly expiresAt: number;
+  } | undefined;
+  let snapshotInFlight: {
+    readonly gen: number;
+    readonly promise: ReturnType<typeof readPublicLinkSnapshot>;
+  } | undefined;
+  let snapshotGen = 0;
+
+  const invalidateSnapshotCache = () => {
+    snapshotGen += 1;
+    cachedSnapshot = undefined;
+    snapshotInFlight = undefined;
+  };
+
+  const readSnapshot: typeof readPublicLinkSnapshot = async (snapOpts) => {
+    const now = Date.now();
+    if (cachedSnapshot && now < cachedSnapshot.expiresAt) {
+      return cachedSnapshot.value;
+    }
+    if (snapshotInFlight && snapshotInFlight.gen === snapshotGen) {
+      return snapshotInFlight.promise;
+    }
+    const gen = snapshotGen;
+    const promise = rawReadSnapshot(snapOpts).then((value) => {
+      if (snapshotGen === gen && snapshotCacheTtlMs > 0) {
+        cachedSnapshot = { value, expiresAt: Date.now() + snapshotCacheTtlMs };
+      }
+      return value;
+    }).finally(() => {
+      if (snapshotInFlight?.gen === gen) snapshotInFlight = undefined;
+    });
+    snapshotInFlight = { gen, promise };
+    return promise;
+  };
 
   let boundPort = 0;
   const server = createServer((req, res) => {
@@ -81,7 +124,8 @@ export async function startPublicLinkLocalUiServer(
       html,
       tokenBuffer,
       getPort: () => boundPort,
-      readSnapshot
+      readSnapshot,
+      invalidateSnapshotCache
     });
   });
 
@@ -122,6 +166,7 @@ async function handleRequest(
     readonly tokenBuffer: Buffer;
     readonly getPort: () => number;
     readonly readSnapshot: typeof readPublicLinkSnapshot;
+    readonly invalidateSnapshotCache: () => void;
   }
 ): Promise<void> {
   res.setHeader('Cache-Control', 'no-store');
@@ -148,6 +193,9 @@ async function handleRequest(
   }
 
   if (method === 'GET' && pathname === '/api/local/state') {
+    if (!verifyLocalStateGetSecurity(req, ctx.getPort(), ctx.tokenBuffer)) {
+      return sendJson(res, 403, { error: 'Forbidden cross-site or missing local token' });
+    }
     try {
       const config = await ctx.options.configStore.load();
       const snapshot = await ctx.readSnapshot({
@@ -160,11 +208,13 @@ async function handleRequest(
         try { packageVersion = verifyPublicSourcePackage(sourceRoot).packageVersion; } catch { /* ignore */ }
       }
       const runtime = ctx.options.getRuntimeStatus();
+      const codexHealth = ctx.options.getCodexHealth?.() ?? null;
       return sendJson(res, 200, {
         ok: true,
         localUiUrl: `http://127.0.0.1:${ctx.getPort()}`,
         ...(packageVersion ? { packageVersion } : {}),
         runtime,
+        codexHealth,
         snapshot,
         workspacePath: config?.workspace?.canonicalRoot ?? null,
         recoveryTask: ctx.options.getRecoveryTask() ?? null,
@@ -196,6 +246,8 @@ async function handleRequest(
     return sendJson(res, 400, { error: error instanceof Error ? error.message : 'Invalid JSON body' });
   }
 
+  ctx.invalidateSnapshotCache();
+
   if (pathname === '/api/local/codex-config') {
     try {
       const current = await ctx.options.configStore.load();
@@ -209,12 +261,29 @@ async function handleRequest(
         const p = body.provider as Record<string, unknown>;
         const mode = p.mode === 'custom' ? 'custom' : p.mode === 'inherit' ? 'inherit' : undefined;
         if (!mode) return sendJson(res, 400, { error: 'codex.provider.mode is invalid' });
-        const baseUrl = typeof p.baseUrl === 'string'
-          ? (p.baseUrl.trim() || undefined)
-          : current.codex?.provider?.baseUrl;
+        const savedBaseUrl = normalizeBaseUrlForMatch(current.codex?.provider?.baseUrl);
+        let baseUrl: string | undefined;
+        if (mode === 'inherit') {
+          if (typeof p.baseUrl === 'string') {
+            const trimmed = p.baseUrl.trim();
+            baseUrl = trimmed ? (normalizeBaseUrlForMatch(trimmed) ?? savedBaseUrl) : undefined;
+          } else {
+            baseUrl = savedBaseUrl;
+          }
+        } else {
+          baseUrl = typeof p.baseUrl === 'string'
+            ? (p.baseUrl.trim() || undefined)
+            : current.codex?.provider?.baseUrl;
+        }
+        const incomingNormalizedBaseUrl = normalizeBaseUrlForMatch(baseUrl);
         const clearApiKey = p.clearApiKey === true;
         const providedKey = typeof p.apiKey === 'string' ? p.apiKey.trim() : '';
-        const apiKey = clearApiKey ? undefined : (providedKey || current.codex?.provider?.apiKey);
+        const canReuseSavedKey = Boolean(
+          incomingNormalizedBaseUrl && savedBaseUrl && incomingNormalizedBaseUrl === savedBaseUrl
+        );
+        const apiKey = clearApiKey
+          ? undefined
+          : (providedKey || (canReuseSavedKey ? current.codex?.provider?.apiKey : undefined));
         if (mode === 'custom' || baseUrl || apiKey) {
           providerInput = {
             mode,
@@ -234,10 +303,12 @@ async function handleRequest(
       });
       await ctx.options.configStore.save({ ...current, codex: parsed });
       const applied = await ctx.options.onCodexConfigUpdated(parsed);
+      ctx.invalidateSnapshotCache();
       return sendJson(res, 200, {
         ok: true,
         codex: publicCodexView(parsed),
-        appliedImmediately: applied.appliedImmediately
+        appliedImmediately: applied.appliedImmediately,
+        ...(applied.restartError ? { restartError: applied.restartError } : {})
       });
     } catch (error) {
       return sendJson(res, 400, { error: error instanceof Error ? error.message : 'Codex 配置无效' });
@@ -247,17 +318,25 @@ async function handleRequest(
   if (pathname === '/api/local/codex-test') {
     try {
       const current = await ctx.options.configStore.load();
-      const baseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : '';
+      const rawBaseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : '';
+      const incomingNormalizedBaseUrl = normalizeBaseUrlForMatch(rawBaseUrl);
+      const savedBaseUrl = normalizeBaseUrlForMatch(current?.codex?.provider?.baseUrl);
       const model = typeof body.model === 'string' ? body.model.trim() : '';
       const clearApiKey = body.clearApiKey === true;
       const providedKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
-      const apiKey = clearApiKey ? undefined : (providedKey || current?.codex?.provider?.apiKey);
+      const canReuseSavedKey = Boolean(
+        incomingNormalizedBaseUrl && savedBaseUrl && incomingNormalizedBaseUrl === savedBaseUrl
+      );
+      const apiKey = clearApiKey
+        ? undefined
+        : (providedKey || (canReuseSavedKey ? current?.codex?.provider?.apiKey : undefined));
       const testFn = ctx.options.testProviderConnection ?? testCustomCodexProviderConnection;
       const result = await testFn({
-        baseUrl,
+        baseUrl: incomingNormalizedBaseUrl ?? rawBaseUrl,
         model,
         ...(apiKey ? { apiKey } : {})
       });
+      ctx.invalidateSnapshotCache();
       return sendJson(res, 200, result);
     } catch (error) {
       return sendJson(res, 400, { ok: false, error: error instanceof Error ? error.message : '连接测试参数无效' });
@@ -278,6 +357,7 @@ async function handleRequest(
             mode
           });
       await ctx.options.onKbSynced?.(current).catch(() => undefined);
+      ctx.invalidateSnapshotCache();
       return sendJson(res, 200, {
         ok: true,
         mode: result.mode,
@@ -323,6 +403,7 @@ async function handleRequest(
         ...(scope ? { scope } : {}),
         limit
       });
+      ctx.invalidateSnapshotCache();
       return sendJson(res, 200, { ok: true, hits });
     } catch (error) {
       return sendJson(res, 500, { error: error instanceof Error ? error.message : '知识库检索失败' });
@@ -331,11 +412,23 @@ async function handleRequest(
 
   if (pathname === '/api/local/recovery/clear') {
     const result = await ctx.options.clearRecoveryTask();
+    ctx.invalidateSnapshotCache();
     if (result.busy) return sendJson(res, 409, { error: '当前存在正在执行的问答任务，暂不可清除恢复锁' });
     return sendJson(res, 200, { ok: true, cleared: result.cleared });
   }
 
   return sendJson(res, 404, { error: 'Not found' });
+}
+
+function normalizeBaseUrlForMatch(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  try {
+    return customProviderBaseUrl(trimmed).url;
+  } catch {
+    return undefined;
+  }
 }
 
 function publicCodexView(codex?: PublicLinkCodexConfig) {
@@ -352,16 +445,31 @@ function publicCodexView(codex?: PublicLinkCodexConfig) {
   };
 }
 
+function verifyLocalToken(req: IncomingMessage, expectedToken: Buffer): boolean {
+  const provided = req.headers['x-cekai-local-token'];
+  if (typeof provided !== 'string') return false;
+  const actual = Buffer.from(provided, 'utf8');
+  return actual.length === expectedToken.length && timingSafeEqual(actual, expectedToken);
+}
+
+function verifyLocalStateGetSecurity(req: IncomingMessage, port: number, expectedToken: Buffer): boolean {
+  const origin = req.headers.origin;
+  if (origin !== undefined) {
+    const allowedOrigins = new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`]);
+    if (!allowedOrigins.has(origin)) return false;
+  }
+  const fetchSite = req.headers['sec-fetch-site'];
+  if (fetchSite && fetchSite !== 'same-origin') return false;
+  return verifyLocalToken(req, expectedToken);
+}
+
 function verifyLocalPostSecurity(req: IncomingMessage, port: number, expectedToken: Buffer): boolean {
   const origin = req.headers.origin;
   const allowedOrigins = new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`]);
   if (!origin || !allowedOrigins.has(origin)) return false;
   const fetchSite = req.headers['sec-fetch-site'];
   if (fetchSite && fetchSite !== 'same-origin') return false;
-  const provided = req.headers['x-cekai-local-token'];
-  if (typeof provided !== 'string') return false;
-  const actual = Buffer.from(provided, 'utf8');
-  return actual.length === expectedToken.length && timingSafeEqual(actual, expectedToken);
+  return verifyLocalToken(req, expectedToken);
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {

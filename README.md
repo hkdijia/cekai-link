@@ -7,7 +7,7 @@ The standalone client is open source under Apache-2.0. Central is a separate ser
 
 ## 中文接入指引
 
-通过 npm 安装部署方批准的精确版本，无需 clone 仓库；Mac、Windows、Linux 使用同一个 Node.js 包。以下命令以 `@cekaitech/cekai-link@1.0.0` 为例，执行前确认该版本已在 npm 发行且获目标 Central 准入。已有设备按部署方安排升级，保留原配置和配对，无需重新登记工作区。
+通过 npm 安装部署方批准的精确版本，无需 clone 仓库；Mac、Windows、Linux 使用同一个 Node.js 包。以下命令以 `@cekaitech/cekai-link@1.2.2` 为例，执行前确认该版本已在 npm 发行（或由可信部署方提供原 tarball）且获目标 Central 准入。已有设备按部署方安排升级，保留原配置和配对，无需重新登记工作区。
 
 ### 1. 安装前准备
 
@@ -19,9 +19,9 @@ git --version
 codex --version
 ```
 
-还需使用自己的账号完成一次原生 Codex 问答。找到可执行文件不代表模型账号或额度可用；Link 不代装、登录或修改个人 Codex 配置。
+还需使用自己的账号完成一次原生 Codex 问答。找到可执行文件不代表模型账号或额度可用；Link 不代装、登录或修改个人 `~/.codex` 配置。
 
-向可信部署方取得 Central HTTPS 地址和自己的设备配对码。新 Central 支持 setup 自动获取精确兼容材料，无需传送文件或输入文件路径；离线或旧 Central 仍可使用部署方提供的匹配文件，放在项目和安装包之外。部署方需确认当前包已获 Central 准入；安装和下载材料本身不授予准入。
+向可信部署方取得 Central HTTPS 地址和自己的设备配对码。自 `1.1.1+` 起，开启协议准入（`protocol` 模式）的 Central 直接按协议版本与最低版本门槛（`packageVersion >= minVersion`）准入，**无需依赖单版本绑定的 `compatibility.json` 映射文件**；若接入启用 `exact-approval` 白名单或旧版 Central，`setup` 仍支持自动拉取或读取部署方提供的匹配文件。安装本身不授予准入。
 
 选择本机已有的工作目录。设备配对、工作区登记、聊天会话绑定是三个步骤；安装 Link 不会自动绑定目录或切换会话。
 
@@ -30,7 +30,7 @@ codex --version
 Mac / Linux 使用当前用户可写的 npm global prefix，不为 Link 修改系统目录权限：
 
 ```sh
-npm install --global --ignore-scripts @cekaitech/cekai-link@1.0.0
+npm install --global --ignore-scripts @cekaitech/cekai-link@1.2.2
 cekai-link setup
 ```
 
@@ -39,11 +39,11 @@ cekai-link setup
 Windows 在普通用户 PowerShell 使用 `.cmd`，无需修改全局执行策略：
 
 ```powershell
-npm.cmd install --global --ignore-scripts @cekaitech/cekai-link@1.0.0
+npm.cmd install --global --ignore-scripts @cekaitech/cekai-link@1.2.2
 cekai-link.cmd setup
 ```
 
-setup 先自校验安装包并检查 Codex，再询问可信 Central 地址。按精确包摘要获取、严格校验并原子保存在 Link 用户目录后，才隐藏询问配对码。请求不含凭据、配对码或工作区；拒绝重定向，10 秒超时、16 KiB 上限。失败时可输入部署方文件路径，或退出稍后重试，不消耗配对码。确认设备名称、自己选择的目录和登记操作；已配对设备沿用保存地址，有效兼容文件可离线复用，run 不后台下载或更新。
+setup 先自校验安装包并检查 Codex，再询问可信 Central 地址，随后隐藏询问配对码（若目标 Central 提供精确兼容材料也会自动核验保存；协议准入模式下无映射文件即可直接运行）。请求不含凭据、配对码或工作区；拒绝重定向，10 秒超时、16 KiB 上限。确认设备名称、自己选择的目录和登记操作；已配对设备沿用保存地址，run 不后台下载或更新。
 
 中途退出后重新运行 setup，会继续缺失步骤；配对成功但目录尚未登记时，不需重新配对。Windows 若找不到入口，可使用 npm prefix 中的正式命令：
 
@@ -52,17 +52,51 @@ $LinkPrefix = (npm.cmd config get prefix).Trim()
 & (Join-Path $LinkPrefix 'cekai-link.cmd') setup
 ```
 
-### 3. 运行、绑定会话和提问
+### 3. 运行、本机面板、绑定会话和提问
 
-Mac / Linux 运行 `cekai-link run`，Windows 运行 `cekai-link.cmd run`，保持前台终端打开。在自己的目标机器人会话，按提示显式选择本机设备和工作区；setup 登记目录不会自动切换已有聊天会话。
+Mac / Linux 运行 `cekai-link run`，Windows 运行 `cekai-link.cmd run`，保持前台终端打开；或安装用户级后台服务 `cekai-link service install`。在自己的目标机器人会话，按提示显式选择本机设备和工作区；setup 登记目录不会自动切换已有聊天会话。
 
-另开终端运行 `cekai-link inspect --json`（Windows 为 `cekai-link.cmd inspect --json`）。整体应为 `ready`，设备已配对、工作区已登记、聊天绑定为 `active`，运行状态为 `running` / `fresh`，包完整性为 `verified`，Central 准入为 `accepted` 且可派发。未就绪时按 `nextAction` 操作。
+运行期间，Link 默认在本机回环地址启动客户端运维面板 **`http://127.0.0.1:4318`**（若端口占用自动顺延尝试 `4318–4328`；可通过环境变量 `CEKAI_LINK_UI_PORT` 指定端口，或设 `CEKAI_LINK_UI_PORT=0` 关闭）。本机面板与云端 Central 运维大屏完全分离，仅限本机访问并强制 `Host` / 同源 `Origin` / `Sec-Fetch-Site` / 随机 `X-Cekai-Local-Token` 校验，支持：
+
+- 查看客户端版本、心跳序号、Central 准入、会话绑定与异常诊断（空闲时可安全清理已终态的 `recoveryTask` 保护锁）；
+- 只读查看本机 `~/.codex/config.toml` 默认模型与全局 MCP 摘要，在线调节 Link 专属 `model`、`reasoningEffort`、`isolateMcpServers` 或配置 **Link 独立自定义模型连接**（OpenAI Responses 兼容网关，保存即空闲热生效，绝不修改 `~/.codex` 或 `cc-switch`）；
+- 一键触发本地知识库增量/全量索引同步与本地只读检索试跑。
+
+另开终端运行 `cekai-link inspect --json`（Windows 为 `cekai-link.cmd inspect --json`）。整体应为 `ready`，设备已配对、工作区已登记、聊天绑定为 `active`，运行状态为 `running` / `fresh`，包完整性为 `verified`，Central 准入为 `accepted` 且可派发，并显示 `localUiUrl`。未就绪时按 `nextAction` 操作。
 
 在已绑定会话发送普通问题，例如“请只读概述当前工作区的用途。”不要求 `/agent`。确认收到回答和最终回执；安装成功或 inspect 就绪不能代替首次真实问答。
 
-Ctrl+C 正常停止当前前台 Link，配置和登记保留。确认旧进程已退出且无待恢复任务后可再次 run，不需重新配对。也可在正常停止前台后，显式安装用户级后台服务，见下方说明；默认仍为前台运行，不自动更新。
+Ctrl+C 正常停止当前前台 Link，配置和登记保留。确认旧进程已退出且无待恢复任务后可再次 run，不需重新配对。也可在正常停止前台后，显式管理用户级后台服务（`service install | start | status | stop | restart | uninstall`），见下方说明；默认仍为前台运行，不自动更新。
 
-### 4. 遇到问题时
+### 4. 本地 Codex 参数、独立自定义连接与本地知识库（`1.1+` / `1.2.2`）
+
+#### Codex 参数与独立自定义模型连接（`config` 与本机面板）
+
+```sh
+cekai-link config show
+cekai-link config set --model gpt-5-mini --reasoning-effort low --isolate-mcp true
+cekai-link config set --model inherit --provider-mode inherit
+```
+
+- 默认启用 `reasoningEffort=low` 与 `isolateMcpServers=true`（自动在子进程级禁用非 `cekai-kb` 的本机全局 MCP，减少无关工具加载耗时，不改动 `~/.codex/config.toml`）。
+- 如需为 Link 单独指定 OpenAI `responses` 兼容网关，可在 `http://127.0.0.1:4318` 面板切换为「Link 独立自定义连接」，填写 HTTPS `Base URL`（仅本机回环允许 HTTP）、`API Key` 与模型名并点击「测试连接」和保存。
+- `API Key` 仅保存在本机 `config.json`（只写不回显，绝不上传 Central，仅通过子进程环境变量 `CEKAI_LINK_CODEX_API_KEY` 注入 `codex app-server`，不进入命令行参数）；修改 `Base URL` 时不会将旧网关的已保存 `API Key` 发送或绑定到新地址；在 CLI 下可随时通过 `cekai-link config set --provider-mode inherit` 切回跟随本机默认配置。运行中的空闲服务会在保存后自动热重载 Codex 子进程。
+
+#### 本地只读知识库与 `cekai-kb` MCP（`kb`）
+
+```sh
+cekai-link kb set --path /absolute/path/to/vault [--name cekai-doc] [--scope my-project]
+cekai-link kb sync [--full]
+cekai-link kb status
+cekai-link kb search "门店经营助手" [--scope my-project] [--raw] [--limit 6]
+cekai-link kb mcp [--path /absolute/path/to/vault]
+cekai-link kb unset
+```
+
+- 原地只读挂载本机 Markdown / Obsidian 知识库，索引缓存 `kb-index.json` 仅写入 Link 自有状态目录，**绝不在原知识库目录内新建、修改或删除任何文件**；`kb unset` 仅解除挂载并清理本地索引缓存。
+- 运行期间自动在 `127.0.0.1` 随机端口挂载只读 Streamable-HTTP `cekai-kb` MCP（含 `kb_overview` / `kb_search` / `kb_read` / `kb_related`），也可通过 `cekai-link kb mcp` 以标准 `stdio` 模式供本机 Codex / IDE 复用；本机知识库路径绝不上传 Central。
+
+### 5. 遇到问题时
 
 | inspect 下一步 | 最小动作 |
 | --- | --- |
@@ -80,18 +114,18 @@ Ctrl+C 正常停止当前前台 Link，配置和登记保留。确认旧进程�
 
 反馈实际失败时，只提供发生时间（含时区）、安装版本、可见错误类别、是否收到最终回执，以及 inspect 的状态和下一步。不发送配对码、配置文件、凭据、工作目录、问题或回答正文、原始日志。
 
-### 5. 数据与执行边界
+### 6. 数据与执行边界
 
-Link 固定绑定工作目录、`sandbox=read-only` 和 `approval_policy=never`，继承个人 Codex 的 Skills、MCP、model/provider 配置，不干预答案。Codex 对外部工具的规则继续生效；文件只读沙箱不保证外部 MCP 或网络工具没有副作用。
+Link 固定绑定工作目录、`sandbox=read-only` 和 `approval_policy=never`，默认继承个人 Codex 的 Skills、MCP、model/provider 配置（或按需隔离非 `cekai-kb` 全局 MCP / 启用 Link 独立自定义网关），不干预答案。Codex 对外部工具的规则继续生效；文件只读沙箱不保证外部 MCP 或网络工具没有副作用。
 
-问题和回答会经过 Central 及用户配置的 Codex、模型或工具提供方；大屏脱敏不等于问答内容不传输。Central 接收确认后的设备名称（默认主机名）、工作区身份摘要、平台和任务生命周期事实，登记不上传工作目录或 Git remote；摘要仍可关联。Codex 可能保留本机会话数据。inspect 与大屏省略正文、路径、凭据和原始错误。
+问题和回答会经过 Central 及用户配置的 Codex、模型或工具提供方；大屏脱敏不等于问答内容不传输。Central 接收确认后的设备名称（默认主机名）、工作区身份摘要、平台、本地知识库脱敏统计和任务生命周期事实，登记不上传工作目录、知识库本机路径、API Key 或 Git remote；摘要仍可关联。Codex 可能保留本机会话数据。inspect 与大屏省略正文、路径、凭据和原始错误。
 
-## Install and first use
+## Install and first use (`1.2.2`)
 
-Install the exact version approved by your deployment owner. The examples use `@cekaitech/cekai-link@1.0.0`; confirm that the version exists on npm and that your Central accepts it before installing. Mac, Windows and Linux use the same Node.js package; no repository clone is needed. Existing devices upgrade on the deployment owner's schedule and keep their configuration, pairing and workspace registration:
+Install the exact version approved by your deployment owner. The examples use `@cekaitech/cekai-link@1.2.2`; confirm that the version exists on npm (or via an owner-provided tarball) and that your Central accepts it before installing. Mac, Windows and Linux use the same Node.js package; no repository clone is needed. Existing devices upgrade on the deployment owner's schedule and keep their configuration, pairing and workspace registration:
 
 ```sh
-npm install --global --ignore-scripts @cekaitech/cekai-link@1.0.0
+npm install --global --ignore-scripts @cekaitech/cekai-link@1.2.2
 ```
 
 For offline installation, replace the package specifier with an owner-provided original tarball path and check its SHA256 against the trusted delivery record. Installing a package does not grant Central admission.
@@ -101,12 +135,10 @@ Use `npm.cmd` and `cekai-link.cmd` in Windows PowerShell. You do not need to cha
 Before setup you need:
 
 1. Node.js 20+ and a separately installed, working Codex CLI with your own account/configuration. Link does not install or log in to Codex. Git is needed for Git workspace identity.
-2. A trusted deployment owner's HTTPS Central origin and pairing code. Setup downloads metadata for the exact installed package; offline or older servers still support an owner-provided matching file outside the package/workspace. Neither material grants admission.
+2. A trusted deployment owner's HTTPS Central origin and pairing code. Since `1.1.1+`, Centrals running in `protocol` admission mode verify `protocolVersion` and `packageVersion >= minVersion` directly without requiring a per-build `compatibility.json` mapping file; older or `exact-approval` Centrals still support automatic bootstrap or an owner-provided matching file outside the package/workspace.
 3. A local workspace you choose, and an explicit binding in your target robot conversation. Workspace registration does not switch another user's conversation.
 
-Run `cekai-link setup`, then `cekai-link run` in the foreground. Follow the next action from `cekai-link inspect`; explicitly bind the target conversation before asking questions. Natural-language questions do not require `/agent`. Keep the foreground terminal open; Ctrl+C stops only this Link. After a normal stop, optional current-user background execution is available below. There is no automatic update.
-
-Setup self-checks the package and locates Codex, asks for the trusted Central origin, then downloads and validates exact compatibility metadata before collecting a hidden pairing code. It rejects redirects, limits reads to 10 seconds / 16 KiB, sends no credentials or workspace information, and atomically stores metadata in Link-owned state. A valid saved file works offline. Download failure offers the manual-file path without consuming a code or replacing working config. Paired devices keep their saved server; run never downloads updates:
+Run `cekai-link setup`, then `cekai-link run` in the foreground (or `cekai-link service install` for background execution). While running, Link serves a loopback-only local client console on **`http://127.0.0.1:4318`** (falls back across `4318–4328`; override via `CEKAI_LINK_UI_PORT` or disable via `CEKAI_LINK_UI_PORT=0`), protected by `Host`, same-origin `Origin`, `Sec-Fetch-Site`, and a per-process `X-Cekai-Local-Token`. Follow the next action from `cekai-link inspect`; explicitly bind the target conversation before asking questions. Natural-language questions do not require `/agent`.
 
 ```sh
 cekai-link setup
@@ -120,7 +152,20 @@ cekai-link.cmd setup
 cekai-link.cmd run
 ```
 
-An explicit `CEKAI_LINK_COMPATIBILITY_PATH` override wins and is revalidated; an invalid override never silently falls back. Executable detection proves Codex is located, not that account/model access works.
+An explicit `CEKAI_LINK_COMPATIBILITY_PATH` override wins when set; executable detection proves Codex is located, not that account/model access works.
+
+## 1.2 local console, isolated custom provider, and read-only knowledge base
+
+- **Loopback console (`http://127.0.0.1:4318`)**: Strictly local to `127.0.0.1` and separate from Central's `/api/agent/link` dashboard. Displays live runtime/Codex health, workspace & binding status, safe idle `recoveryTask` lock clearing, read-only `~/.codex/config.toml` defaults, live Codex tuning, isolated custom OpenAI `responses` provider setup + connection testing, and local KB sync/search.
+- **CLI tuning (`cekai-link config <show|set>`)**:
+  ```sh
+  cekai-link config show
+  cekai-link config set [--model <name|inherit>] [--reasoning-effort <minimal|low|medium|high|xhigh|inherit>] [--isolate-mcp <true|false>] [--provider-mode <inherit>]
+  ```
+  Custom provider API keys are write-only in local `config.json`, bound strictly to their normalized HTTPS `baseUrl`, never sent to Central, and passed to `codex app-server` exclusively via child env (`CEKAI_LINK_CODEX_API_KEY`) without modifying `~/.codex/config.toml`. Idle services hot-reload updated Codex settings automatically.
+- **Read-only local knowledge base (`cekai-link kb <set|sync|status|search|unset|mcp>`)**:
+  Mounts a local Obsidian/Markdown folder in-place strictly read-only (caching `kb-index.json` only inside Link's state directory, never writing to the vault) and exposes read-only `cekai-kb` MCP tools (`kb_overview`, `kb_search`, `kb_read`, `kb_related`) over loopback HTTP and `cekai-link kb mcp` stdio.
+- **Service restart**: `cekai-link service <install|start|status|stop|restart|uninstall>` now includes `service restart` for clean one-step user-service restarts.
 
 ## 1.0 self-service lifecycle
 
@@ -156,6 +201,7 @@ After setup, stop foreground run normally and confirm inspect has no pending rec
 ```sh
 cekai-link service install
 cekai-link service status
+cekai-link service restart
 cekai-link service stop
 cekai-link service start
 cekai-link service uninstall
@@ -221,7 +267,7 @@ Build digests prove content consistency, not publisher authenticity or authoriza
 
 ## Build from source
 
-This source targets version `1.0.0`. A clean source build is not a registry publication or production approval; use the exact released package accepted by your deployment owner for daily use.
+This source targets version `1.2.2`. A clean source build is not a registry publication or production approval; use the exact released package accepted by your deployment owner for daily use.
 
 ```sh
 npm ci --ignore-scripts

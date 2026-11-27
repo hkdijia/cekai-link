@@ -185,13 +185,16 @@ export function parsePublicLinkConfig(value: unknown): PublicLinkConfig {
 const VALID_CODEX_REASONING_EFFORTS = new Set<PublicLinkCodexReasoningEffort>(['minimal', 'low', 'medium', 'high', 'xhigh', 'inherit']);
 
 export function customProviderBaseUrl(value: string): { readonly url: string; readonly loopback: boolean } {
+  if (typeof value !== 'string' || value.length === 0 || value.trim() !== value || /[?#]/.test(value)) {
+    throw new Error('codex.provider.baseUrl is invalid');
+  }
   let url: URL;
   try { url = new URL(value); } catch { throw new Error('codex.provider.baseUrl is invalid'); }
   const loopback = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(url.hostname);
   if (url.username || url.password || url.search || url.hash || (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback))) {
     throw new Error('codex.provider.baseUrl must use HTTPS; HTTP is allowed only for loopback testing');
   }
-  return { url: value.replace(/\/+$/, ''), loopback };
+  return { url: url.toString().replace(/\/+$/, ''), loopback };
 }
 
 export function parseCodexConfig(value: unknown): PublicLinkCodexConfig {

@@ -39,7 +39,10 @@ describe('public Link CLI surface', () => {
     expect(parsePublicLinkArgs(['config', 'set', '--model', 'inherit'])).toEqual({
       command: 'config', configCommand: { action: 'set', model: 'inherit' }
     });
-    for (const argv of [['config'], ['config', 'set'], ['config', 'set', '--model', 'bad model'], ['config', 'set', '--reasoning-effort', 'turbo'], ['config', 'set', '--isolate-mcp', 'yes']]) {
+    expect(parsePublicLinkArgs(['config', 'set', '--model', 'INHERIT', '--provider-mode', 'Inherit'])).toEqual({
+      command: 'config', configCommand: { action: 'set', model: 'inherit', providerMode: 'inherit' }
+    });
+    for (const argv of [['config'], ['config', 'set'], ['config', 'set', '--model', 'bad model'], ['config', 'set', '--reasoning-effort', 'turbo'], ['config', 'set', '--isolate-mcp', 'yes'], ['config', 'set', '--provider-mode', 'custom']]) {
       expect(() => parsePublicLinkArgs(argv)).toThrow('Usage:');
     }
     for (const argv of [['kb'], ['kb', 'set'], ['kb', 'sync', '--unknown'], ['kb', 'search'], ['kb', 'search', '--raw']]) {
@@ -78,6 +81,9 @@ describe('public Link CLI surface', () => {
       expect(text).toContain('cekai-link setup');
       expect(text).toContain('cekai-link run');
       expect(text).toContain('cekai-link inspect [--json]');
+      expect(text).toContain('http://127.0.0.1:4318');
+      expect(text).toContain('CEKAI_LINK_UI_PORT');
+      expect(text).toContain('--provider-mode <inherit>');
       expect(text).toContain('显式绑定');
     }
     expect(verify).not.toHaveBeenCalled();
@@ -88,6 +94,53 @@ describe('public Link CLI surface', () => {
     }
     expect(verify).toHaveBeenCalledWith('/synthetic-package');
     expect(store).not.toHaveBeenCalled(); expect(central).not.toHaveBeenCalled(); expect(serve).not.toHaveBeenCalled();
+  });
+
+  it('switches a saved custom provider back to inherit via config set --provider-mode inherit and case-insensitive --model INHERIT', async () => {
+    let saved: any = {
+      version: 1,
+      serverUrl: 'https://central.example.test',
+      credential: 'cred',
+      workerId: 'w1',
+      deviceId: 'd1',
+      deviceName: 'Mac',
+      codex: {
+        model: 'gpt-5-mini',
+        reasoningEffort: 'medium',
+        isolateMcpServers: true,
+        provider: {
+          mode: 'custom',
+          baseUrl: 'https://relay.example.test/v1',
+          apiKey: 'sk-secret-do-not-echo',
+          wireApi: 'responses'
+        }
+      }
+    };
+    vi.spyOn(config, 'createPublicLinkConfigStore').mockReturnValue({
+      filePath: '/tmp/synthetic-config.json',
+      load: async () => saved,
+      save: async (next) => { saved = next; }
+    });
+    const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    await main(['config', 'set', '--provider-mode', 'inherit', '--model', 'INHERIT']);
+    const printed = String(output.mock.lastCall?.[0]);
+    expect(printed).not.toContain('sk-secret-do-not-echo');
+    expect(JSON.parse(printed)).toMatchObject({
+      ok: true,
+      codex: {
+        model: 'inherit',
+        reasoningEffort: 'medium',
+        isolateMcpServers: true,
+        provider: {
+          mode: 'inherit',
+          baseUrl: 'https://relay.example.test/v1',
+          hasApiKey: true,
+          wireApi: 'responses'
+        }
+      }
+    });
+    expect(saved.codex.model).toBeUndefined();
+    expect(saved.codex.provider.mode).toBe('inherit');
   });
 
   it('rejects unknown or duplicate flags without echoing their contents', () => {

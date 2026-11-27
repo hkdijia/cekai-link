@@ -33,7 +33,13 @@ export type PublicKbCommand =
 
 export type PublicConfigCommand =
   | { readonly action: 'show' }
-  | { readonly action: 'set'; readonly model?: string; readonly reasoningEffort?: PublicLinkCodexReasoningEffort; readonly isolateMcpServers?: boolean };
+  | {
+      readonly action: 'set';
+      readonly model?: string;
+      readonly reasoningEffort?: PublicLinkCodexReasoningEffort;
+      readonly isolateMcpServers?: boolean;
+      readonly providerMode?: 'inherit';
+    };
 
 export type PublicLinkCommand =
   | { readonly command: 'help' | 'version' }
@@ -56,8 +62,8 @@ const help = [
   '  cekai-link setup             配对设备并登记自己选择的工作区；中断后可重新运行',
   '  cekai-link run               前台运行 Link，保持终端打开；Ctrl+C 正常停止',
   '  cekai-link inspect [--json]  查看状态和唯一下一步；status / doctor 为同一入口',
-  '  cekai-link config show       查看本机 Codex 模型、推理档位与全局 MCP 隔离配置',
-  '  cekai-link config set [--model <name|inherit>] [--reasoning-effort <minimal|low|medium|high|xhigh|inherit>] [--isolate-mcp <true|false>]',
+  '  cekai-link config show       查看本机 Codex 模型、连接模式、推理档位与全局 MCP 隔离配置',
+  '  cekai-link config set [--model <name|inherit>] [--reasoning-effort <minimal|low|medium|high|xhigh|inherit>] [--isolate-mcp <true|false>] [--provider-mode <inherit>]',
   '  cekai-link kb set --path <dir> [--name <n>] [--scope <s>]  原地只读挂载本机 Obsidian 知识库并建立索引',
   '  cekai-link kb sync [--full]  增量或全量刷新本地知识库索引（绝不写入知识库目录）',
   '  cekai-link kb status         查看本机知识库挂载与索引统计',
@@ -70,6 +76,7 @@ const help = [
   '  cekai-link update status    升级状态；resume 续接 / rollback 请求恢复保留版本',
   '  cekai-link --version         查看安装包版本和源码身份',
   '  cekai-link --help            查看此帮助（也可使用 help / -h）', '',
+  '本机面板：运行期间默认监听 http://127.0.0.1:4318（仅本机回环，可通过 CEKAI_LINK_UI_PORT 自定义端口或设为 0 关闭），用于配置独立自定义模型连接、管理本地知识库与诊断运行状态。',
   '首次接入：先确认本机 Codex 可独立问答 → setup → run → 在目标聊天显式绑定设备和工作区。',
   '设备配对、工作区登记和聊天绑定分别完成；普通问题无需 /agent。', '',
   '高级入口：',
@@ -114,26 +121,30 @@ function parseConfigArgs(args: readonly string[]): PublicConfigCommand {
     let model: string | undefined;
     let reasoningEffort: PublicLinkCodexReasoningEffort | undefined;
     let isolateMcpServers: boolean | undefined;
+    let providerMode: 'inherit' | undefined;
     for (let i = 1; i < args.length; i += 2) {
       const flag = args[i];
       const value = args[i + 1];
       if (!value) throw new Error(usage);
       if (flag === '--model' && model === undefined && /^[A-Za-z0-9._:/-]{1,120}$/.test(value)) {
-        model = value;
+        model = value.toLowerCase() === 'inherit' ? 'inherit' : value;
       } else if (flag === '--reasoning-effort' && reasoningEffort === undefined && VALID_REASONING_EFFORTS.has(value as PublicLinkCodexReasoningEffort)) {
         reasoningEffort = value as PublicLinkCodexReasoningEffort;
       } else if (flag === '--isolate-mcp' && isolateMcpServers === undefined && (value === 'true' || value === 'false')) {
         isolateMcpServers = value === 'true';
+      } else if (flag === '--provider-mode' && providerMode === undefined && value.toLowerCase() === 'inherit') {
+        providerMode = 'inherit';
       } else {
         throw new Error(usage);
       }
     }
-    if (model === undefined && reasoningEffort === undefined && isolateMcpServers === undefined) throw new Error(usage);
+    if (model === undefined && reasoningEffort === undefined && isolateMcpServers === undefined && providerMode === undefined) throw new Error(usage);
     return {
       action: 'set',
       ...(model !== undefined ? { model } : {}),
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-      ...(isolateMcpServers !== undefined ? { isolateMcpServers } : {})
+      ...(isolateMcpServers !== undefined ? { isolateMcpServers } : {}),
+      ...(providerMode !== undefined ? { providerMode } : {})
     };
   }
   throw new Error(usage);
@@ -300,7 +311,14 @@ async function runConfigCommand(cmd: PublicConfigCommand, config: ReturnType<typ
     return;
   }
   if (!current) throw new Error('Cekai Link is not paired; run pair or setup first');
-  const nextModel = cmd.model === 'inherit' ? undefined : (cmd.model ?? current.codex?.model);
+  const nextModel = cmd.model?.toLowerCase() === 'inherit' ? undefined : (cmd.model ?? current.codex?.model);
+  const nextProvider = cmd.providerMode === 'inherit'
+    ? (current.codex?.provider
+        ? (current.codex.provider.baseUrl || current.codex.provider.apiKey
+            ? { ...current.codex.provider, mode: 'inherit' as const }
+            : undefined)
+        : undefined)
+    : current.codex?.provider;
   const nextCodex = {
     ...(nextModel !== undefined ? { model: nextModel } : {}),
     ...(cmd.reasoningEffort !== undefined
@@ -309,7 +327,7 @@ async function runConfigCommand(cmd: PublicConfigCommand, config: ReturnType<typ
     ...(cmd.isolateMcpServers !== undefined
       ? { isolateMcpServers: cmd.isolateMcpServers }
       : current.codex?.isolateMcpServers !== undefined ? { isolateMcpServers: current.codex.isolateMcpServers } : {}),
-    ...(current.codex?.provider ? { provider: current.codex.provider } : {})
+    ...(nextProvider ? { provider: nextProvider } : {})
   };
   await config.save({ ...current, codex: nextCodex });
   process.stdout.write(`${JSON.stringify({

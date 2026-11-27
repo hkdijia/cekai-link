@@ -370,4 +370,115 @@ describe('public Link read-only runtime', () => {
     expect(api.fail).not.toHaveBeenCalled();
     expect(runtime.status().currentTask).toBeUndefined();
   });
+
+  it('does not clobber a newly saved codex config in runOnce with a pre-register snapshot', async () => {
+    let currentCfg: PublicLinkConfig = { ...config, codex: { model: 'old-model', reasoningEffort: 'low' } };
+    const { runtime, configStore, codex } = await fixture({
+      claim: vi.fn(async () => undefined),
+      register: vi.fn(async () => {
+        // Simulate user saving new codex config while register() is in-flight
+        currentCfg = { ...config, codex: { model: 'new-model', reasoningEffort: 'medium' } };
+        return {};
+      })
+    });
+    vi.spyOn(configStore, 'load').mockImplementation(async () => currentCfg);
+
+    // First pass initializes activeCodexConfigKey; second pass tests hot-reload during register()
+    currentCfg = { ...config, codex: { model: 'initial-model', reasoningEffort: 'low' } };
+    const { runtime: rt2, configStore: cs2, codex: cx2 } = await fixture({
+      claim: vi.fn()
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce(undefined),
+      register: vi.fn()
+        .mockImplementationOnce(async () => ({}))
+        .mockImplementationOnce(async () => {
+          currentCfg = { ...config, codex: { model: 'updated-during-register', reasoningEffort: 'high' } };
+          return {};
+        })
+    });
+    vi.spyOn(cs2, 'load').mockImplementation(async () => currentCfg);
+    await rt2.runOnce();
+    expect(cx2.close).not.toHaveBeenCalled();
+    await rt2.runOnce();
+    expect(cx2.close).toHaveBeenCalledOnce();
+    void runtime; void configStore; void codex;
+  });
+
+  it('serializes concurrent heartbeats and surfaces Codex hot-reload failures to local UI', async () => {
+    let inFlightHeartbeats = 0;
+    let maxConcurrentHeartbeats = 0;
+    const seenSequences: number[] = [];
+    const controller = new AbortController();
+    let currentCfg: PublicLinkConfig = { ...config };
+    let failNextCodexStart = false;
+
+    const codex: PublicCodexRuntime = {
+      start: vi.fn(async () => {
+        if (failNextCodexStart) throw new Error('Custom gateway initialization timed out');
+      }),
+      runTurn: vi.fn(async () => 'answer'),
+      health: () => ({ state: failNextCodexStart ? 'failed' : 'ready', activeTurn: false }),
+      close: vi.fn(async () => undefined)
+    };
+
+    const { runtime, configStore, runtimePath } = await fixture({
+      claim: vi.fn(async () => undefined),
+      heartbeat: vi.fn(async (_url, _cred, payload) => {
+        inFlightHeartbeats += 1;
+        maxConcurrentHeartbeats = Math.max(maxConcurrentHeartbeats, inFlightHeartbeats);
+        await new Promise((r) => setTimeout(r, 15));
+        seenSequences.push(payload.sequence);
+        inFlightHeartbeats -= 1;
+      })
+    }, { codex, pollMs: 5_000 });
+
+    vi.spyOn(configStore, 'load').mockImplementation(async () => currentCfg);
+    vi.spyOn(configStore, 'save').mockImplementation(async (next) => { currentCfg = next; });
+
+    const servePromise = runtime.serve(controller.signal);
+    try {
+      await vi.waitFor(() => expect(runtime.status().localUiUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/));
+      const uiUrl = runtime.status().localUiUrl!;
+      const pageHtml = await (await fetch(`${uiUrl}/`)).text();
+      const tokenMatch = /const TOKEN = "([a-f0-9]+)"/.exec(pageHtml);
+      expect(tokenMatch).not.toBeNull();
+      const token = tokenMatch![1]!;
+      const postHeaders = { origin: uiUrl, 'x-cekai-local-token': token, 'content-type': 'application/json' };
+
+      // Trigger concurrent recovery clears to exercise heartbeat serialization
+      await Promise.all([
+        fetch(`${uiUrl}/api/local/recovery/clear`, { method: 'POST', headers: postHeaders, body: '{}' }),
+        fetch(`${uiUrl}/api/local/recovery/clear`, { method: 'POST', headers: postHeaders, body: '{}' })
+      ]);
+
+      // Trigger Codex hot-reload failure and verify restartError + codexHealth
+      failNextCodexStart = true;
+      const reloadRes = await fetch(`${uiUrl}/api/local/codex-config`, {
+        method: 'POST',
+        headers: postHeaders,
+        body: JSON.stringify({ model: 'gpt-5-mini', reasoningEffort: 'low', isolateMcpServers: true })
+      });
+      expect(reloadRes.status).toBe(200);
+      expect(await reloadRes.json()).toMatchObject({
+        ok: true,
+        appliedImmediately: false,
+        restartError: 'Custom gateway initialization timed out'
+      });
+
+      const stateRes = await fetch(`${uiUrl}/api/local/state`, { headers: { 'x-cekai-local-token': token } });
+      expect(stateRes.status).toBe(200);
+      expect(await stateRes.json()).toMatchObject({
+        codexHealth: { state: 'failed', activeTurn: false }
+      });
+
+      expect(maxConcurrentHeartbeats).toBe(1);
+      for (let i = 1; i < seenSequences.length; i += 1) {
+        expect(seenSequences[i]).toBe(seenSequences[i - 1]! + 1);
+      }
+      expect(JSON.parse(await readFile(runtimePath, 'utf8')).lastError).toBe('Custom gateway initialization timed out');
+    } finally {
+      controller.abort();
+      await servePromise.catch(() => undefined);
+    }
+  });
 });

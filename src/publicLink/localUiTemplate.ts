@@ -173,14 +173,14 @@ export function renderPublicLinkLocalUiHtml(localToken: string): string {
             <input id="fApiKey" type="password" placeholder="sk-..." autocomplete="new-password">
           </label>
         </div>
-        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
-          <span id="apiKeyStatusHint" class="hint" style="margin:0;">未保存 API Key</span>
-          <label id="clearApiKeyWrap" class="checkbox hidden" style="margin:0;">
-            <input id="fClearApiKey" type="checkbox">
-            清除已保存 API Key
-          </label>
-        </div>
         <div id="codexTestResult" class="hint hidden" style="margin:8px 0 0;"></div>
+      </div>
+      <div id="apiKeyMetaRow" class="hidden" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin:0 0 12px;padding:8px 12px;border:1px dashed var(--border);border-radius:8px;background:#f8fafc;">
+        <span id="apiKeyStatusHint" class="hint" style="margin:0;">未保存 API Key</span>
+        <label id="clearApiKeyWrap" class="checkbox hidden" style="margin:0;">
+          <input id="fClearApiKey" type="checkbox">
+          清除已保存 API Key
+        </label>
       </div>
       <div class="form-grid">
         <label class="field">
@@ -226,7 +226,6 @@ export function renderPublicLinkLocalUiHtml(localToken: string): string {
   const TOKEN = ${tokenJson};
   const $ = (id) => document.getElementById(id);
   let formDirty = false;
-  let formInitialized = false;
   let toastTimer = null;
 
   function showToast(text) {
@@ -243,10 +242,9 @@ export function renderPublicLinkLocalUiHtml(localToken: string): string {
   }
 
   async function api(path, method = 'GET', body = undefined) {
-    const headers = { accept: 'application/json' };
+    const headers = { accept: 'application/json', 'x-cekai-local-token': TOKEN };
     if (method !== 'GET') {
       headers['content-type'] = 'application/json';
-      headers['x-cekai-local-token'] = TOKEN;
     }
     const res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
     const data = await res.json().catch(() => ({}));
@@ -254,11 +252,26 @@ export function renderPublicLinkLocalUiHtml(localToken: string): string {
     return data;
   }
 
+  function isValidProviderUrl(raw) {
+    if (!raw || /[?#]/.test(raw)) return false;
+    try {
+      const parsed = new URL(raw);
+      const loopback = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(parsed.hostname);
+      if (parsed.username || parsed.password || parsed.search || parsed.hash) return false;
+      return parsed.protocol === 'https:' || (parsed.protocol === 'http:' && loopback);
+    } catch {
+      return false;
+    }
+  }
+
   function renderState(data) {
     const snap = data.snapshot || {};
     const overall = snap.overall || 'unknown';
     setBadge($('overallBadge'), overall === 'ready' ? '运行就绪' : overall === 'degraded' ? '状态降级' : overall, overall === 'ready' ? 'ok' : overall === 'degraded' ? 'warn' : 'err');
-    const eng = snap.runtime?.engine || data.runtime?.state || 'unknown';
+    const codexState = data.codexHealth?.state;
+    const eng = codexState === 'failed'
+      ? 'failed'
+      : (snap.runtime?.engine || codexState || data.runtime?.state || 'unknown');
     setBadge($('engineBadge'), eng === 'ready' ? '空闲待命' : eng === 'busy' ? '问答执行中' : eng, eng === 'ready' ? 'ok' : eng === 'busy' ? 'warn' : 'err');
 
     $('vVersion').textContent = (data.packageVersion || '-') + (snap.release?.publicSourceRevision ? ' (' + snap.release.publicSourceRevision.slice(0, 8) + ')' : '');
@@ -288,6 +301,7 @@ export function renderPublicLinkLocalUiHtml(localToken: string): string {
 
     const codex = data.codex || {};
     const provider = codex.provider || { mode: 'inherit', baseUrl: '', hasApiKey: false, wireApi: 'responses' };
+    savedBaseUrl = provider.baseUrl || '';
     if (provider.mode === 'custom') {
       let hostLabel = '独立连接';
       try { hostLabel = '独立连接 · ' + new URL(provider.baseUrl).host; } catch {}
@@ -295,7 +309,7 @@ export function renderPublicLinkLocalUiHtml(localToken: string): string {
     } else {
       setBadge($('codexModeBadge'), '跟随 cc-switch', 'ok');
     }
-    if (!formDirty || !formInitialized) {
+    if (!formDirty) {
       $('fProviderMode').value = provider.mode === 'custom' ? 'custom' : 'inherit';
       $('fBaseUrl').value = provider.baseUrl || '';
       $('fApiKey').value = '';
@@ -304,7 +318,6 @@ export function renderPublicLinkLocalUiHtml(localToken: string): string {
       $('fEffort').value = codex.reasoningEffort || 'low';
       $('fIsolateMcp').checked = codex.isolateMcpServers !== false;
       updateProviderUi(provider.hasApiKey === true);
-      formInitialized = true;
     } else {
       updateApiKeyHint(provider.hasApiKey === true);
     }
@@ -332,15 +345,21 @@ export function renderPublicLinkLocalUiHtml(localToken: string): string {
   }
 
   let savedHasApiKey = false;
+  let savedBaseUrl = '';
+  function syncApiKeyMetaVisibility() {
+    const isCustom = $('fProviderMode').value === 'custom';
+    $('apiKeyMetaRow').classList.toggle('hidden', !isCustom && !savedHasApiKey);
+    $('clearApiKeyWrap').classList.toggle('hidden', !savedHasApiKey);
+  }
   function updateApiKeyHint(hasKey) {
     savedHasApiKey = Boolean(hasKey);
-    $('fApiKey').placeholder = savedHasApiKey ? '已保存（留空保持不变，输入新值可覆盖）' : 'sk-...';
+    $('fApiKey').placeholder = savedHasApiKey ? '已保存（留空并保持同一 Base URL 则沿用，输入新值可覆盖）' : 'sk-...';
     $('apiKeyStatusHint').textContent = savedHasApiKey ? '状态：已安全保存本机 API Key（不回显明文）' : '状态：尚未保存 API Key';
-    if (savedHasApiKey) $('clearApiKeyWrap').classList.remove('hidden');
-    else $('clearApiKeyWrap').classList.add('hidden');
+    syncApiKeyMetaVisibility();
   }
   function updateProviderUi(hasKey) {
     if (hasKey !== undefined) updateApiKeyHint(hasKey);
+    else syncApiKeyMetaVisibility();
     const isCustom = $('fProviderMode').value === 'custom';
     $('customProviderBox').classList.toggle('hidden', !isCustom);
     $('testCodexBtn').classList.toggle('hidden', !isCustom);
@@ -393,13 +412,17 @@ export function renderPublicLinkLocalUiHtml(localToken: string): string {
     try {
       const mode = $('fProviderMode').value === 'custom' ? 'custom' : 'inherit';
       const modelInput = $('fModel').value.trim();
+      const rawBaseUrl = $('fBaseUrl').value.trim();
+      const baseUrl = mode === 'inherit' && rawBaseUrl && !isValidProviderUrl(rawBaseUrl)
+        ? savedBaseUrl
+        : rawBaseUrl;
       const payload = {
         model: modelInput || 'inherit',
         reasoningEffort: $('fEffort').value,
         isolateMcpServers: $('fIsolateMcp').checked,
         provider: {
           mode,
-          baseUrl: $('fBaseUrl').value.trim(),
+          baseUrl,
           apiKey: $('fApiKey').value.trim(),
           clearApiKey: $('fClearApiKey').checked,
           wireApi: 'responses'
@@ -409,7 +432,11 @@ export function renderPublicLinkLocalUiHtml(localToken: string): string {
       formDirty = false;
       $('fApiKey').value = '';
       $('fClearApiKey').checked = false;
-      showToast(res.appliedImmediately ? '已保存并立即热生效！' : '已保存，将在当前问答结束后自动生效');
+      if (res.restartError) {
+        showToast('已保存配置，但热重启 Codex 失败：' + res.restartError);
+      } else {
+        showToast(res.appliedImmediately ? '已保存并立即热生效！' : '已保存，将在当前问答结束后自动生效');
+      }
       await refresh();
     } catch (err) {
       showToast('保存失败：' + err.message);
@@ -451,11 +478,13 @@ export function renderPublicLinkLocalUiHtml(localToken: string): string {
         return;
       }
       for (const hit of res.hits) {
+        const docPath = hit.docPath || hit.relativePath || '';
+        const headingPath = hit.headingPath || hit.heading || '';
         const box = document.createElement('div');
         box.className = 'hit';
         const head = document.createElement('div');
         head.className = 'hit-head';
-        head.textContent = hit.title || hit.relativePath;
+        head.textContent = hit.title || docPath || '未命名文档';
         if (hit.status) {
           const tag = document.createElement('span');
           tag.className = 'tag';
@@ -464,7 +493,7 @@ export function renderPublicLinkLocalUiHtml(localToken: string): string {
         }
         const meta = document.createElement('div');
         meta.className = 'hit-path';
-        meta.textContent = hit.relativePath + (hit.heading ? ' · ' + hit.heading : '');
+        meta.textContent = docPath + (headingPath ? ' · ' + headingPath : '');
         const snip = document.createElement('div');
         snip.className = 'hit-snippet';
         snip.textContent = hit.snippet || '';

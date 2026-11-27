@@ -66,35 +66,62 @@ export function createPublicCodexRuntime(options: {
   const startupTimeoutMs = options.startupTimeoutMs ?? 30_000;
   const threads = new Map<string, string>();
   let connection: PublicCodexConnection | undefined;
-  let starting: Promise<void> | undefined;
+  let starting: { readonly gen: number; readonly promise: Promise<void> } | undefined;
+  let startingCandidate: PublicCodexConnection | undefined;
+  let generation = 0;
   let state: 'stopped' | 'starting' | 'ready' | 'busy' | 'failed' = 'stopped';
   let activeTurn = false;
 
   const start = async (): Promise<void> => {
     if (connection) return;
-    if (starting) return starting;
+    if (starting && starting.gen === generation) return starting.promise;
+    const myGen = ++generation;
     state = 'starting';
-    starting = (async () => {
-      const candidate = await connect().catch((error) => { state = 'failed'; throw error; });
+    let attempt!: { readonly gen: number; readonly promise: Promise<void> };
+    const promise = (async () => {
+      let candidate: PublicCodexConnection;
+      try {
+        candidate = await connect();
+      } catch (error) {
+        if (generation === myGen) state = 'failed';
+        throw error;
+      }
+      if (generation !== myGen) {
+        await candidate.close().catch(() => undefined);
+        throw new Error('Codex app-server startup was superseded');
+      }
+      startingCandidate = candidate;
       try {
         await withTimeout(candidate.request('initialize', { clientInfo: { name: 'cekai-link', title: 'Cekai Link', version: 'public-1' }, capabilities: {} }), startupTimeoutMs, 'Codex app-server initialization timed out');
+        if (generation !== myGen) {
+          await candidate.close().catch(() => undefined);
+          throw new Error('Codex app-server startup was superseded');
+        }
         await candidate.notify('initialized');
+        if (generation !== myGen) {
+          await candidate.close().catch(() => undefined);
+          throw new Error('Codex app-server startup was superseded');
+        }
         connection = candidate;
         state = 'ready';
         void candidate.closed.then(() => {
           if (connection !== candidate) return;
           connection = undefined;
           threads.clear();
-          state = 'failed';
+          if (generation === myGen) state = 'failed';
         });
       } catch (error) {
-        state = 'failed';
-        await candidate.close();
+        if (generation === myGen) state = 'failed';
+        await candidate.close().catch(() => undefined);
         throw error;
-      } finally { starting = undefined; }
+      } finally {
+        if (startingCandidate === candidate) startingCandidate = undefined;
+        if (starting === attempt) starting = undefined;
+      }
     })();
-    try { await starting; }
-    finally { starting = undefined; }
+    attempt = { gen: myGen, promise };
+    starting = attempt;
+    return promise;
   };
 
   return {
@@ -127,11 +154,16 @@ export function createPublicCodexRuntime(options: {
       } catch (error) {
         // Do not start another turn while an interrupted/failed turn may still
         // own this connection. Close only our child and rebuild on the next pass.
-        await starting?.catch(() => undefined);
+        const failGen = ++generation;
+        starting = undefined;
+        const candidateToClose = startingCandidate;
+        startingCandidate = undefined;
         const current = connection;
-        connection = undefined; threads.clear();
+        connection = undefined;
+        threads.clear();
         if (current) await current.close();
-        state = 'failed';
+        if (candidateToClose) await candidateToClose.close().catch(() => undefined);
+        if (generation === failGen) state = 'failed';
         throw error;
       } finally {
         activeTurn = false;
@@ -140,11 +172,17 @@ export function createPublicCodexRuntime(options: {
     },
     health() { return { state, activeTurn }; },
     async close() {
+      const closeGen = ++generation;
+      starting = undefined;
+      const candidateToClose = startingCandidate;
+      startingCandidate = undefined;
       const current = connection;
       connection = undefined;
       threads.clear();
-      if (current) await current.close();
       state = 'stopped';
+      if (current) await current.close();
+      if (candidateToClose) await candidateToClose.close().catch(() => undefined);
+      if (generation === closeGen) state = 'stopped';
     }
   };
 }
@@ -335,6 +373,46 @@ export async function createPublicCodexConnection(launch: PublicCodexLaunchSpec 
   return createJsonLineConnection(child, closeTimeoutMs);
 }
 
+const MAX_PROVIDER_ERROR_BODY_BYTES = 4096;
+
+function redactApiKey(text: string, apiKey: string | undefined): string {
+  if (!apiKey) return text;
+  let sanitized = text.split(apiKey).join('[redacted]');
+  const encoded = encodeURIComponent(apiKey);
+  if (encoded !== apiKey) {
+    sanitized = sanitized.split(encoded).join('[redacted]');
+  }
+  return sanitized;
+}
+
+async function readBoundedResponseText(res: Response, maxBytes = MAX_PROVIDER_ERROR_BODY_BYTES): Promise<string> {
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      const remaining = maxBytes - total;
+      if (value.byteLength > remaining) {
+        chunks.push(value.subarray(0, remaining));
+        total += remaining;
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+    if (total >= maxBytes) {
+      await reader.cancel().catch(() => undefined);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 export async function testCustomCodexProviderConnection(input: {
   readonly baseUrl: string;
   readonly model: string;
@@ -367,6 +445,7 @@ export async function testCustomCodexProviderConnection(input: {
     const res = await fetchFn(`${url}/responses`, {
       method: 'POST',
       headers,
+      redirect: 'error',
       body: JSON.stringify({ model, input: 'ping', max_output_tokens: 16, store: false }),
       signal: AbortSignal.timeout(input.timeoutMs ?? 15_000)
     });
@@ -377,7 +456,7 @@ export async function testCustomCodexProviderConnection(input: {
     }
     let detail = '';
     try {
-      const text = (await res.text()).slice(0, 400);
+      const text = await readBoundedResponseText(res, MAX_PROVIDER_ERROR_BODY_BYTES);
       const parsed = JSON.parse(text) as { error?: { message?: unknown }; message?: unknown };
       const msg = typeof parsed.error?.message === 'string'
         ? parsed.error.message
@@ -385,7 +464,7 @@ export async function testCustomCodexProviderConnection(input: {
           ? parsed.message
           : '';
       if (msg) {
-        const sanitized = apiKey ? msg.split(apiKey).join('[redacted]') : msg;
+        const sanitized = redactApiKey(msg, apiKey);
         detail = `: ${sanitized.slice(0, 180)}`;
       }
     } catch {
@@ -394,8 +473,13 @@ export async function testCustomCodexProviderConnection(input: {
     return { ok: false, status: res.status, latencyMs, error: `HTTP ${res.status}${detail}` };
   } catch (error) {
     const latencyMs = Date.now() - startedAt;
-    const raw = error instanceof Error ? error.message : '连接失败';
-    const message = /abort|timeout/i.test(raw) ? '连接超时，请检查 Base URL 与网络连通性' : raw.slice(0, 180);
+    const raw = redactApiKey(error instanceof Error ? error.message : '连接失败', apiKey);
+    const causeRaw = error instanceof Error && error.cause instanceof Error ? redactApiKey(error.cause.message, apiKey) : '';
+    const message = /abort|timeout/i.test(raw)
+      ? '连接超时，请检查 Base URL 与网络连通性'
+      : /redirect/i.test(raw) || /redirect/i.test(causeRaw)
+        ? '连接被拒绝：不允许 HTTP 重定向'
+        : raw.slice(0, 180);
     return { ok: false, latencyMs, error: message };
   }
 }

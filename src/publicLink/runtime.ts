@@ -86,6 +86,8 @@ export function createPublicLinkRuntime(input: {
   let sequenceLoaded = false;
   let recoveryTask: string | undefined;
   let pendingPublish: Promise<void> = Promise.resolve();
+  let pendingHeartbeat: Promise<void> = Promise.resolve();
+  let pendingCodexReload: Promise<void> = Promise.resolve();
   let owning = false;
 
   const withOwnership = async <T>(action: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
@@ -192,26 +194,44 @@ export function createPublicLinkRuntime(input: {
     return config;
   };
 
-  const applyCodexConfigIfChanged = async (
+  const applyCodexConfigIfChanged = (
     nextCodex: PublicLinkCodexConfig | undefined,
     options: { readonly restartImmediately?: boolean } = {}
-  ): Promise<{ readonly appliedImmediately: boolean }> => {
-    currentCodexConfig = nextCodex;
-    const nextKey = JSON.stringify(nextCodex ?? {});
-    if (activeCodexConfigKey === undefined) {
+  ): Promise<{ readonly appliedImmediately: boolean; readonly restartError?: string }> => {
+    const reload = pendingCodexReload.then(async () => {
+      currentCodexConfig = nextCodex;
+      const nextKey = JSON.stringify(nextCodex ?? {});
+      const health = codex.health();
+      if (health.activeTurn || state === 'busy') {
+        return { appliedImmediately: false };
+      }
+      if (activeCodexConfigKey === undefined && !options.restartImmediately) {
+        activeCodexConfigKey = nextKey;
+        return { appliedImmediately: true };
+      }
+      if (activeCodexConfigKey === nextKey && (!options.restartImmediately || health.state === 'ready')) {
+        return { appliedImmediately: true };
+      }
       activeCodexConfigKey = nextKey;
+      await codex.close().catch(() => undefined);
+      if (options.restartImmediately) {
+        try {
+          await codex.start();
+          if (lastError && state !== 'failed') {
+            lastError = undefined;
+            await publish().catch(() => undefined);
+          }
+        } catch (error) {
+          const restartError = error instanceof Error ? error.message : 'Codex 重启失败';
+          lastError = restartError;
+          await publish().catch(() => undefined);
+          return { appliedImmediately: false, restartError };
+        }
+      }
       return { appliedImmediately: true };
-    }
-    if (activeCodexConfigKey === nextKey) return { appliedImmediately: true };
-    if (codex.health().activeTurn || state === 'busy') {
-      return { appliedImmediately: false };
-    }
-    activeCodexConfigKey = nextKey;
-    await codex.close().catch(() => undefined);
-    if (options.restartImmediately) {
-      await codex.start().catch(() => undefined);
-    }
-    return { appliedImmediately: true };
+    });
+    pendingCodexReload = reload.then(() => undefined, () => undefined);
+    return reload;
   };
 
   const closeLocalUi = async (): Promise<void> => {
@@ -251,13 +271,17 @@ export function createPublicLinkRuntime(input: {
     }
   };
 
-  const heartbeat = async (config: PublicLinkConfig): Promise<void> => {
-    await loadSequence();
-    const health = runtimeHealth(config);
-    if (health.artifactIntegrity === 'invalid') throw new Error('Public Link package integrity is invalid');
-    if (!Number.isSafeInteger(sequence + 1)) throw new Error('Link heartbeat sequence is exhausted');
-    sequence += 1;
-    await api.heartbeat(config.serverUrl, config.credential, { sequence, ...(currentTask ? { currentTaskId: currentTask } : {}), ...(input.identity ? { identity: input.identity } : {}), runtimeHealth: health });
+  const heartbeat = (config: PublicLinkConfig): Promise<void> => {
+    const beat = pendingHeartbeat.then(async () => {
+      await loadSequence();
+      const health = runtimeHealth(config);
+      if (health.artifactIntegrity === 'invalid') throw new Error('Public Link package integrity is invalid');
+      if (!Number.isSafeInteger(sequence + 1)) throw new Error('Link heartbeat sequence is exhausted');
+      sequence += 1;
+      await api.heartbeat(config.serverUrl, config.credential, { sequence, ...(currentTask ? { currentTaskId: currentTask } : {}), ...(input.identity ? { identity: input.identity } : {}), runtimeHealth: health });
+    });
+    pendingHeartbeat = beat.catch(() => undefined);
+    return beat;
   };
 
   const processPendingControlCommand = async (config: PublicLinkConfig): Promise<void> => {
@@ -330,9 +354,10 @@ export function createPublicLinkRuntime(input: {
     await publish();
     if (recoveryTask) throw new Error('Link runtime recovery required; inspect the previous task before restarting');
     await assertNoPendingUpdate(configStore.filePath);
-    await applyCodexConfigIfChanged(config.codex, { restartImmediately: false });
+    const latestConfig = (await configStore.load().catch(() => undefined)) ?? config;
+    await applyCodexConfigIfChanged(latestConfig.codex, { restartImmediately: false });
     state = 'running'; await publish();
-    await processPendingControlCommand(config);
+    await processPendingControlCommand(latestConfig);
     const task = await api.claim(config.serverUrl, config.credential, leaseMs);
     if (!task) { await heartbeat(config); return 'no-task'; }
     currentTask = task.taskId; state = 'busy';
@@ -455,6 +480,7 @@ export function createPublicLinkRuntime(input: {
               ...(localUi ? { localUiUrl: localUi.url } : {}),
               updatedAt: new Date().toISOString()
             }),
+            getCodexHealth: () => codex.health(),
             getRecoveryTask: () => recoveryTask,
             clearRecoveryTask: async () => {
               if (codex.health().activeTurn || state === 'busy') return { cleared: false, busy: true };

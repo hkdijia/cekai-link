@@ -166,6 +166,7 @@ describe('public Link Codex adapter', () => {
       'https://relay.example.test/v1/responses',
       expect.objectContaining({
         method: 'POST',
+        redirect: 'error',
         headers: expect.objectContaining({ authorization: 'Bearer sk-super-secret-relay-key' })
       })
     );
@@ -181,6 +182,84 @@ describe('public Link Codex adapter', () => {
     expect(errRes.status).toBe(401);
     expect(errRes.error).not.toContain('sk-super-secret-relay-key');
     expect(errRes.error).toContain('[redacted]');
+
+    // Verify catch exception messages also redact apiKey
+    const throwFetch = vi.fn(async () => {
+      throw new Error('Upstream gateway rejected Bearer sk-super-secret-relay-key');
+    });
+    const throwRes = await testCustomCodexProviderConnection({
+      baseUrl: 'https://relay.example.test/v1',
+      model: 'gpt-5-mini',
+      apiKey: 'sk-super-secret-relay-key',
+      fetchImpl: throwFetch as unknown as typeof fetch
+    });
+    expect(throwRes.ok).toBe(false);
+    expect(throwRes.error).not.toContain('sk-super-secret-relay-key');
+    expect(throwRes.error).toContain('[redacted]');
+
+    // Verify bounded 4096-byte error body stream read cancels oversized streams
+    let streamCanceled = false;
+    let pulledChunks = 0;
+    const hugeStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulledChunks += 1;
+        controller.enqueue(new Uint8Array(2048).fill(65));
+      },
+      cancel() {
+        streamCanceled = true;
+      }
+    });
+    const hugeRes = await testCustomCodexProviderConnection({
+      baseUrl: 'https://relay.example.test/v1',
+      model: 'gpt-5-mini',
+      apiKey: 'sk-super-secret-relay-key',
+      fetchImpl: (async () => new Response(hugeStream, { status: 502 })) as unknown as typeof fetch
+    });
+    expect(hugeRes.ok).toBe(false);
+    expect(hugeRes.status).toBe(502);
+    expect(streamCanceled).toBe(true);
+    expect(pulledChunks).toBeLessThanOrEqual(3);
+  });
+
+  it('invalidates in-flight starting attempts on close() so stale V1 never wins over V2 or leaks an orphan child', async () => {
+    let resolveV1Connect!: (conn: PublicCodexConnection) => void;
+    const v1ConnectPromise = new Promise<PublicCodexConnection>((resolve) => { resolveV1Connect = resolve; });
+    const v1 = connectionFixture();
+    const v1CloseSpy = vi.spyOn(v1.connection, 'close');
+    const v2 = connectionFixture();
+    const v2CloseSpy = vi.spyOn(v2.connection, 'close');
+
+    let attempt = 0;
+    const runtime = createPublicCodexRuntime({
+      connect: vi.fn(() => {
+        attempt += 1;
+        return attempt === 1 ? v1ConnectPromise : Promise.resolve(v2.connection);
+      })
+    });
+
+    const p1 = runtime.start();
+    expect(runtime.health().state).toBe('starting');
+
+    // Hot-reload closes while V1 connect is still in-flight, then starts V2
+    await runtime.close();
+    expect(runtime.health().state).toBe('stopped');
+
+    await runtime.start();
+    expect(runtime.health().state).toBe('ready');
+
+    // Now stale V1 settles: must be closed immediately and never overwrite V2
+    resolveV1Connect(v1.connection);
+    await expect(p1).rejects.toThrow('superseded');
+    expect(v1CloseSpy).toHaveBeenCalledOnce();
+    expect(v2CloseSpy).not.toHaveBeenCalled();
+    expect(runtime.health().state).toBe('ready');
+
+    await expect(
+      runtime.runTurn({ workspaceKey: 'ws', bindingRef: 'bind', cwd: '/ws', request: 'check v2', timeoutMs: 2_000 })
+    ).resolves.toBe('exact answer');
+    expect(v2.calls.some((c) => c.method === 'turn/start')).toBe(true);
+    expect(v1.calls.some((c) => c.method === 'turn/start')).toBe(false);
+    await runtime.close();
   });
 
   it('reuses one Codex thread per registered workspace but starts a new turn', async () => {

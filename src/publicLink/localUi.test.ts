@@ -59,15 +59,30 @@ describe('public Link local loopback UI server', () => {
     };
     await configStore.save(savedConfig);
 
-    const onCodexConfigUpdated = vi.fn(async () => ({ appliedImmediately: true }));
+    const onCodexConfigUpdated = vi.fn<
+      (codex: NonNullable<PublicLinkConfig['codex']>) => Promise<{ appliedImmediately: boolean; restartError?: string }>
+    >(async () => ({ appliedImmediately: true }));
     const onKbSynced = vi.fn(async () => undefined);
     const testProviderConnection = vi.fn(async () => ({ ok: true, status: 200, latencyMs: 42 }));
     let recoveryTask: string | undefined = 'task-stuck-1';
+    let codexHealthState: 'stopped' | 'starting' | 'ready' | 'busy' | 'failed' = 'ready';
     const clearRecoveryTask = vi.fn(async () => {
       const had = Boolean(recoveryTask);
       recoveryTask = undefined;
       return { cleared: had };
     });
+    const readSnapshot = vi.fn(async () => ({
+      schemaVersion: 1 as const,
+      overall: 'ready' as const,
+      setup: { installation: 'installed' as const, pairing: 'paired' as const, workspaceRegistration: 'registered' as const, conversationBinding: 'active' as const },
+      runtime: { launcher: 'running' as const, heartbeat: 'fresh' as const, engine: 'ready' as const, codexInstallation: 'found' as const, lastFailure: null },
+      release: { artifactMode: 'immutable' as const, artifactIntegrity: 'verified' as const, centralCompatibility: 'accepted' as const, centralDispatchReady: true },
+      scope: { registeredProjectCount: 1 },
+      sources: { localConfiguration: 'available' as const, central: 'available' as const },
+      lifecycle: { service: 'enabled' as const, update: 'none' as const },
+      knowledgeBase: { configured: true, name: kb.name, status: 'ready' as const, docCount: 1, activeDocCount: 1, chunkCount: 1 },
+      nextAction: { code: 'ask-project-question' as const, label: 'Ask', reason: 'Ready' }
+    }));
 
     const handle = await startPublicLinkLocalUiServer({
       configStore,
@@ -80,42 +95,50 @@ describe('public Link local loopback UI server', () => {
         sequence: 42,
         updatedAt: new Date().toISOString()
       }),
+      getCodexHealth: () => ({ state: codexHealthState, activeTurn: false }),
       getRecoveryTask: () => recoveryTask,
       clearRecoveryTask,
       getKbMcp: () => undefined,
       onCodexConfigUpdated,
       onKbSynced,
       testProviderConnection,
-      readSnapshot: async () => ({
-        schemaVersion: 1,
-        overall: 'ready',
-        setup: { installation: 'installed', pairing: 'paired', workspaceRegistration: 'registered', conversationBinding: 'active' },
-        runtime: { launcher: 'running', heartbeat: 'fresh', engine: 'ready', codexInstallation: 'found', lastFailure: null },
-        release: { artifactMode: 'immutable', artifactIntegrity: 'verified', centralCompatibility: 'accepted', centralDispatchReady: true },
-        scope: { registeredProjectCount: 1 },
-        sources: { localConfiguration: 'available', central: 'available' },
-        lifecycle: { service: 'enabled', update: 'none' },
-        knowledgeBase: { configured: true, name: kb.name, status: 'ready', docCount: 1, activeDocCount: 1, chunkCount: 1 },
-        nextAction: { code: 'ask-project-question', label: 'Ask', reason: 'Ready' }
-      })
+      readSnapshot
     });
     expect(handle).toBeDefined();
     handles.push(handle!);
 
-    // 1. GET / serves strict CSP HTML without exposing credential
+    // 1. GET / serves strict CSP HTML without exposing credential, with fixed template invariants
     const page = await fetch(`${handle!.url}/`);
     expect(page.status).toBe(200);
     expect(page.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
     const html = await page.text();
     expect(html).toContain('Cekai Link 本机面板');
     expect(html).not.toContain('super-secret-bearer-token');
+    expect(html).toContain('hit.docPath || hit.relativePath');
+    expect(html).toContain('hit.headingPath || hit.heading');
+    expect(html).toContain('if (!formDirty)');
+    expect(html).not.toContain('formInitialized');
+    // Ensure #clearApiKeyWrap is outside #customProviderBox so users can clear stored keys in inherit mode
+    const customBoxEnd = html.indexOf('<div id="apiKeyMetaRow"');
+    const clearWrapPos = html.indexOf('id="clearApiKeyWrap"');
+    expect(customBoxEnd).toBeGreaterThan(0);
+    expect(clearWrapPos).toBeGreaterThan(customBoxEnd);
 
-    // 2. GET /api/local/state returns non-secret summary including ~/.codex/config.toml defaults
-    const stateRes = await fetch(`${handle!.url}/api/local/state`);
+    // 2. GET /api/local/state requires X-Cekai-Local-Token and rejects cross-site requests
+    const unauthStateRes = await fetch(`${handle!.url}/api/local/state`);
+    expect(unauthStateRes.status).toBe(403);
+    const crossSiteStateRes = await fetch(`${handle!.url}/api/local/state`, {
+      headers: { 'x-cekai-local-token': handle!.token, 'sec-fetch-site': 'cross-site' }
+    });
+    expect(crossSiteStateRes.status).toBe(403);
+
+    const stateHeaders = { 'x-cekai-local-token': handle!.token };
+    const stateRes = await fetch(`${handle!.url}/api/local/state`, { headers: stateHeaders });
     expect(stateRes.status).toBe(200);
     const stateText = await stateRes.text();
     expect(stateText).not.toContain('super-secret-bearer-token');
     const state = JSON.parse(stateText);
+    expect(state.codexHealth).toEqual({ state: 'ready', activeTurn: false });
     expect(state.codexDefaults).toEqual({
       defaultProvider: 'custom',
       defaultModel: 'gpt-6.1-sol',
@@ -123,6 +146,12 @@ describe('public Link local loopback UI server', () => {
       globalMcpServers: ['computer-use', 'node_repl']
     });
     expect(state.recoveryTask).toBe('task-stuck-1');
+    expect(readSnapshot).toHaveBeenCalledTimes(1);
+
+    // Polling GET /api/local/state again within 10s reuses cached snapshot
+    const cachedStateRes = await fetch(`${handle!.url}/api/local/state`, { headers: stateHeaders });
+    expect(cachedStateRes.status).toBe(200);
+    expect(readSnapshot).toHaveBeenCalledTimes(1);
 
     // 3. Cross-origin or missing-token POST must be rejected 403
     const badOrigin = await fetch(`${handle!.url}/api/local/codex-config`, {
@@ -226,7 +255,7 @@ describe('public Link local loopback UI server', () => {
     });
     expect((await configStore.load())?.codex?.provider?.apiKey).toBe('sk-local-only-secret-key');
 
-    const stateAfterCustomText = await (await fetch(`${handle!.url}/api/local/state`)).text();
+    const stateAfterCustomText = await (await fetch(`${handle!.url}/api/local/state`, { headers: stateHeaders })).text();
     expect(stateAfterCustomText).not.toContain('sk-local-only-secret-key');
     expect(JSON.parse(stateAfterCustomText).codex.provider).toEqual({
       mode: 'custom',
@@ -234,19 +263,67 @@ describe('public Link local loopback UI server', () => {
       hasApiKey: true,
       wireApi: 'responses'
     });
+    expect(readSnapshot).toHaveBeenCalledTimes(2);
 
-    // Test connection uses saved API key when apiKey input is omitted
+    // Test connection uses saved API key ONLY when normalized baseUrl matches
     const testRes = await fetch(`${handle!.url}/api/local/codex-test`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ baseUrl: 'https://relay.example.test/v1', model: 'gpt-5-mini', apiKey: '' })
+      body: JSON.stringify({ baseUrl: 'https://RELAY.example.test/v1/', model: 'gpt-5-mini', apiKey: '' })
     });
     expect(testRes.status).toBe(200);
     expect(await testRes.json()).toEqual({ ok: true, status: 200, latencyMs: 42 });
-    expect(testProviderConnection).toHaveBeenCalledWith({
+    expect(testProviderConnection).toHaveBeenLastCalledWith({
       baseUrl: 'https://relay.example.test/v1',
       model: 'gpt-5-mini',
       apiKey: 'sk-local-only-secret-key'
+    });
+
+    // Changing baseUrl without typing a new apiKey MUST NOT send the old gateway's saved API key
+    const testNewUrlRes = await fetch(`${handle!.url}/api/local/codex-test`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ baseUrl: 'https://other-gateway.example.test/v1', model: 'gpt-5-mini', apiKey: '' })
+    });
+    expect(testNewUrlRes.status).toBe(200);
+    expect(testProviderConnection).toHaveBeenLastCalledWith({
+      baseUrl: 'https://other-gateway.example.test/v1',
+      model: 'gpt-5-mini'
+    });
+
+    // Saving a different HTTPS baseUrl without a new apiKey must fail validation instead of binding old key
+    const changedHttpsSave = await fetch(`${handle!.url}/api/local/codex-config`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: 'gpt-5-mini',
+        provider: { mode: 'custom', baseUrl: 'https://other-gateway.example.test/v1', apiKey: '' }
+      })
+    });
+    expect(changedHttpsSave.status).toBe(400);
+    expect((await configStore.load())?.codex?.provider?.baseUrl).toBe('https://relay.example.test/v1');
+
+    // Switching to inherit with an invalid hidden draft baseUrl does not fail validation and preserves valid saved URL/key
+    onCodexConfigUpdated.mockResolvedValueOnce({ appliedImmediately: false, restartError: 'Codex restart failed' });
+    codexHealthState = 'failed';
+    const inheritDraftRes = await fetch(`${handle!.url}/api/local/codex-config`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: 'inherit',
+        reasoningEffort: 'low',
+        isolateMcpServers: true,
+        provider: { mode: 'inherit', baseUrl: 'http://invalid-hidden-draft.example', apiKey: '' }
+      })
+    });
+    expect(inheritDraftRes.status).toBe(200);
+    expect(await inheritDraftRes.json()).toMatchObject({
+      ok: true,
+      appliedImmediately: false,
+      restartError: 'Codex restart failed',
+      codex: {
+        provider: { mode: 'inherit', baseUrl: 'https://relay.example.test/v1', hasApiKey: true }
+      }
     });
 
     // Switch back to inherit while clearing saved API key
@@ -262,5 +339,28 @@ describe('public Link local loopback UI server', () => {
     });
     expect(inheritRes.status).toBe(200);
     expect((await configStore.load())?.codex?.provider).toBeUndefined();
+
+    // Also verify loopback custom URL change never inherits a previous gateway's key
+    await configStore.save({
+      ...savedConfig,
+      codex: {
+        model: 'gpt-5-mini',
+        provider: { mode: 'custom', baseUrl: 'https://relay.example.test/v1', apiKey: 'sk-old-secret', wireApi: 'responses' }
+      }
+    });
+    const loopbackSwitchRes = await fetch(`${handle!.url}/api/local/codex-config`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: 'gpt-5-mini',
+        provider: { mode: 'custom', baseUrl: 'http://127.0.0.1:18080/v1', apiKey: '' }
+      })
+    });
+    expect(loopbackSwitchRes.status).toBe(200);
+    expect((await configStore.load())?.codex?.provider).toEqual({
+      mode: 'custom',
+      baseUrl: 'http://127.0.0.1:18080/v1',
+      wireApi: 'responses'
+    });
   });
 });
