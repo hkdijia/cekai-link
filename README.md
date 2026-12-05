@@ -7,7 +7,7 @@ The standalone client is open source under Apache-2.0. Central is a separate ser
 
 ## 中文接入指引
 
-通过 npm 安装部署方批准的精确版本，无需 clone 仓库；Mac、Windows、Linux 使用同一个 Node.js 包。以下命令以 `@cekaitech/cekai-link@1.2.2` 为例，执行前确认该版本已在 npm 发行（或由可信部署方提供原 tarball）且获目标 Central 准入。已有设备按部署方安排升级，保留原配置和配对，无需重新登记工作区。
+通过 npm 安装部署方批准的精确版本，无需 clone 仓库；Mac、Windows、Linux 使用同一个 Node.js 包。以下命令以 `@cekaitech/cekai-link@1.2.3` 为例，执行前确认该版本已在 npm 发行（或由可信部署方提供原 tarball）且获目标 Central 准入。已有设备按部署方安排升级，保留原配置和配对，无需重新登记工作区。
 
 ### 1. 安装前准备
 
@@ -30,7 +30,7 @@ codex --version
 Mac / Linux 使用当前用户可写的 npm global prefix，不为 Link 修改系统目录权限：
 
 ```sh
-npm install --global --ignore-scripts @cekaitech/cekai-link@1.2.2
+npm install --global --ignore-scripts @cekaitech/cekai-link@1.2.3
 cekai-link setup
 ```
 
@@ -39,7 +39,7 @@ cekai-link setup
 Windows 在普通用户 PowerShell 使用 `.cmd`，无需修改全局执行策略：
 
 ```powershell
-npm.cmd install --global --ignore-scripts @cekaitech/cekai-link@1.2.2
+npm.cmd install --global --ignore-scripts @cekaitech/cekai-link@1.2.3
 cekai-link.cmd setup
 ```
 
@@ -68,7 +68,7 @@ Mac / Linux 运行 `cekai-link run`，Windows 运行 `cekai-link.cmd run`，保�
 
 Ctrl+C 正常停止当前前台 Link，配置和登记保留。确认旧进程已退出且无待恢复任务后可再次 run，不需重新配对。也可在正常停止前台后，显式管理用户级后台服务（`service install | start | status | stop | restart | uninstall`），见下方说明；默认仍为前台运行，不自动更新。
 
-### 4. 本地 Codex 参数、独立自定义连接与本地知识库（`1.1+` / `1.2.2`）
+### 4. 本地 Codex 参数、独立自定义连接与本地知识库（`1.1+` / `1.2.3`）
 
 #### Codex 参数与独立自定义模型连接（`config` 与本机面板）
 
@@ -120,12 +120,12 @@ Link 固定绑定工作目录、`sandbox=read-only` 和 `approval_policy=never`�
 
 问题和回答会经过 Central 及用户配置的 Codex、模型或工具提供方；大屏脱敏不等于问答内容不传输。Central 接收确认后的设备名称（默认主机名）、工作区身份摘要、平台、本地知识库脱敏统计和任务生命周期事实，登记不上传工作目录、知识库本机路径、API Key 或 Git remote；摘要仍可关联。Codex 可能保留本机会话数据。inspect 与大屏省略正文、路径、凭据和原始错误。
 
-## Install and first use (`1.2.2`)
+## Install and first use (`1.2.3`)
 
-Install the exact version approved by your deployment owner. The examples use `@cekaitech/cekai-link@1.2.2`; confirm that the version exists on npm (or via an owner-provided tarball) and that your Central accepts it before installing. Mac, Windows and Linux use the same Node.js package; no repository clone is needed. Existing devices upgrade on the deployment owner's schedule and keep their configuration, pairing and workspace registration:
+Install the exact version approved by your deployment owner. The examples use `@cekaitech/cekai-link@1.2.3`; confirm that the version exists on npm (or via an owner-provided tarball) and that your Central accepts it before installing. Mac, Windows and Linux use the same Node.js package; no repository clone is needed. Existing devices upgrade on the deployment owner's schedule and keep their configuration, pairing and workspace registration:
 
 ```sh
-npm install --global --ignore-scripts @cekaitech/cekai-link@1.2.2
+npm install --global --ignore-scripts @cekaitech/cekai-link@1.2.3
 ```
 
 For offline installation, replace the package specifier with an owner-provided original tarball path and check its SHA256 against the trusted delivery record. Installing a package does not grant Central admission.
@@ -267,7 +267,7 @@ Build digests prove content consistency, not publisher authenticity or authoriza
 
 ## Build from source
 
-This source targets version `1.2.2`. A clean source build is not a registry publication or production approval; use the exact released package accepted by your deployment owner for daily use.
+This source targets version `1.2.3`. A clean source build is not a registry publication or production approval; use the exact released package accepted by your deployment owner for daily use.
 
 ```sh
 npm ci --ignore-scripts

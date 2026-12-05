@@ -17,7 +17,7 @@ describe('public Link Central API', () => {
   });
 
   it('pairs with the read-only capability only', async () => {
-    const fetchPort = vi.fn(async (_input: URL | RequestInfo, init?: RequestInit) => new Response(JSON.stringify({
+    const fetchPort = vi.fn(async (_input: URL | RequestInfo, _init?: RequestInit) => new Response(JSON.stringify({
       ok: true, credential: 'credential', worker: { workerId: 'worker', deviceId: 'device' }
     }), { status: 200, headers: { 'content-type': 'application/json' } }));
     const api = createPublicLinkApi(fetchPort as typeof fetch);

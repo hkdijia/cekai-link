@@ -1,6 +1,6 @@
 {
   "name": "@cekaitech/cekai-link",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "private": false,
   "license": "Apache-2.0",
   "description": "Node.js client for workspace-bound Cekai Link questions through Codex CLI.",
@@ -37,6 +37,7 @@
     "packageFormat": 4
   },
   "scripts": {
+    "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
     "test": "vitest run --maxWorkers=1",
     "build": "tsc -p tsconfig.json && node tools/publicLink/buildSourcePackage.mjs"
   },

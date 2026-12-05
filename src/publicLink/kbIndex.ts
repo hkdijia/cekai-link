@@ -149,18 +149,25 @@ export async function syncKnowledgeBaseIndex(input: {
   if (rootIdentity !== input.config.rootIdentity) {
     throw new Error('Knowledge base directory identity does not match configured vault');
   }
-  const previous = mode === 'full'
-    ? undefined
-    : input.previous ?? (input.indexPath ? await readKnowledgeBaseIndex(input.indexPath) : undefined);
+  let loadedFromIndexPath = false;
+  let rawPrevious = mode === 'full' ? undefined : input.previous;
+  if (mode !== 'full' && !rawPrevious && input.indexPath) {
+    rawPrevious = await readKnowledgeBaseIndex(input.indexPath);
+    if (rawPrevious) loadedFromIndexPath = true;
+  }
+  const validPrevious = rawPrevious
+    && rawPrevious.schemaVersion === 1
+    && rawPrevious.rootIdentity === rootIdentity
+    && Array.isArray(rawPrevious.documents)
+    ? rawPrevious
+    : undefined;
   const previousByPath = new Map<string, KnowledgeBaseDocument>(
-    previous && previous.rootIdentity === rootIdentity
-      ? previous.documents.map((doc) => [doc.docPath, doc])
+    validPrevious
+      ? validPrevious.documents.map((doc) => [doc.docPath, doc])
       : []
   );
 
-  const discovered: Array<{ readonly docPath: string; readonly fullPath: string; readonly mtimeMs: number; readonly size: number }> = [];
-  const warnings: string[] = [];
-  await walkMarkdownFiles(canonicalRoot, canonicalRoot, discovered, warnings);
+  const { files: discovered, warnings } = await walkMarkdownFiles(canonicalRoot);
   discovered.sort((left, right) => left.docPath.localeCompare(right.docPath));
 
   let added = 0;
@@ -170,9 +177,9 @@ export async function syncKnowledgeBaseIndex(input: {
   const seenPaths = new Set<string>();
 
   for (const file of discovered) {
-    seenPaths.add(file.docPath);
     const cached = previousByPath.get(file.docPath);
     if (cached && cached.mtimeMs === file.mtimeMs && cached.size === file.size) {
+      seenPaths.add(file.docPath);
       unchanged += 1;
       const { backLinks: _drop, ...withoutBackLinks } = cached;
       rawDocs.push(withoutBackLinks);
@@ -185,6 +192,7 @@ export async function syncKnowledgeBaseIndex(input: {
       warnings.push(`unreadable:${file.docPath}`);
       continue;
     }
+    seenPaths.add(file.docPath);
     const sha256 = createHash('sha256').update(content, 'utf8').digest('hex');
     if (cached && cached.sha256 === sha256) {
       unchanged += 1;
@@ -205,6 +213,26 @@ export async function syncKnowledgeBaseIndex(input: {
   let removed = 0;
   for (const oldPath of previousByPath.keys()) {
     if (!seenPaths.has(oldPath)) removed += 1;
+  }
+
+  const boundedWarnings = warnings.slice(0, 50);
+  if (
+    mode === 'incremental'
+    && validPrevious
+    && validPrevious.vaultName === input.config.name
+    && added === 0
+    && updated === 0
+    && removed === 0
+    && rawDocs.length === validPrevious.documents.length
+    && stringArraysEqual(boundedWarnings, validPrevious.warnings)
+  ) {
+    const indexOnDisk = !input.indexPath
+      || loadedFromIndexPath
+      || await lstat(input.indexPath).then((details) => details.isFile() && !details.isSymbolicLink(), () => false);
+    if (indexOnDisk) {
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      return { index: validPrevious, mode, added: 0, updated: 0, removed: 0, unchanged, durationMs };
+    }
   }
 
   const documents = resolveWikilinkGraph(rawDocs);
@@ -229,7 +257,7 @@ export async function syncKnowledgeBaseIndex(input: {
       chunkCount,
       warningCount: warnings.length
     },
-    warnings: warnings.slice(0, 50),
+    warnings: boundedWarnings,
     projects,
     documents
   };
@@ -301,78 +329,84 @@ export function searchKnowledgeBase(
   const queryLower = query.toLowerCase();
   const preferredScope = options.scope?.trim().toLowerCase();
 
-  const candidates: Array<{ readonly doc: KnowledgeBaseDocument; readonly chunk: KnowledgeBaseChunk; readonly tokens: readonly string[] }> = [];
-  const docFreq = new Map<string, number>();
+  const corpus = getPreparedCorpus(index, Boolean(options.includeRaw), Boolean(options.includeMaintenance));
+  if (corpus.totalChunks === 0) return [];
 
-  for (const doc of index.documents) {
-    if (doc.partition === 'raw' && !options.includeRaw) continue;
-    if ((doc.partition === 'maintenance' || doc.status === 'template') && !options.includeMaintenance) continue;
-    for (const chunk of doc.chunks) {
-      const tokens = tokenizeForSearch(`${doc.title} ${doc.scope} ${chunk.headingPath} ${chunk.text}`);
-      const unique = new Set(tokens);
-      for (const token of unique) docFreq.set(token, (docFreq.get(token) ?? 0) + 1);
-      candidates.push({ doc, chunk, tokens });
+  const candidateIndices: number[] = [];
+  if (queryTokens.length === 1) {
+    const list = corpus.postings.get(queryTokens[0]!);
+    if (!list || list.length === 0) return [];
+    candidateIndices.push(...list);
+  } else {
+    const seen = new Uint8Array(corpus.totalChunks);
+    for (const token of queryTokens) {
+      const list = corpus.postings.get(token);
+      if (!list) continue;
+      for (let idx = 0; idx < list.length; idx++) {
+        const entryIndex = list[idx]!;
+        if (seen[entryIndex] === 0) {
+          seen[entryIndex] = 1;
+          candidateIndices.push(entryIndex);
+        }
+      }
     }
+    if (candidateIndices.length === 0) return [];
+    candidateIndices.sort((left, right) => left - right);
   }
-  if (candidates.length === 0) return [];
 
-  const totalChunks = candidates.length;
-  const avgLength = candidates.reduce((sum, entry) => sum + entry.tokens.length, 0) / totalChunks || 1;
   const k1 = 1.2;
   const b = 0.75;
+  const queryIdfs = queryTokens.map((token) => {
+    const df = corpus.docFreq.get(token) ?? 0;
+    return Math.log(1 + (corpus.totalChunks - df + 0.5) / (df + 0.5));
+  });
 
-  const scored: KnowledgeBaseSearchHit[] = [];
-  for (const { doc, chunk, tokens } of candidates) {
-    const freq = new Map<string, number>();
-    for (const token of tokens) freq.set(token, (freq.get(token) ?? 0) + 1);
-
+  const ranked: Array<{ readonly entry: PreparedCorpusEntry; readonly score: number }> = [];
+  for (let c = 0; c < candidateIndices.length; c++) {
+    const entry = corpus.entries[candidateIndices[c]!]!;
+    const norm = k1 * (1 - b + b * (entry.tokenCount / corpus.avgLength));
     let bm25 = 0;
-    for (const token of queryTokens) {
-      const tf = freq.get(token) ?? 0;
+    for (let q = 0; q < queryTokens.length; q++) {
+      const tf = entry.termFreq.get(queryTokens[q]!) ?? 0;
       if (tf === 0) continue;
-      const df = docFreq.get(token) ?? 0;
-      const idf = Math.log(1 + (totalChunks - df + 0.5) / (df + 0.5));
-      bm25 += idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (tokens.length / avgLength))));
+      bm25 += queryIdfs[q]! * ((tf * (k1 + 1)) / (tf + norm));
     }
     if (bm25 <= 0) continue;
 
     // Boost exact substring match in title, headingPath, or chunk body.
-    const metaText = `${doc.title} ${doc.docPath} ${chunk.headingPath}`.toLowerCase();
     let boost = 1.0;
-    if (metaText.includes(queryLower)) boost *= 2.2;
-    else if (chunk.text.toLowerCase().includes(queryLower)) boost *= 1.4;
+    if (entry.metaLower.includes(queryLower)) boost *= 2.2;
+    else if (entry.textLower.includes(queryLower)) boost *= 1.4;
 
     // Boost matching project scope and global rules/experiences.
     if (preferredScope) {
-      const docScope = doc.scope.toLowerCase();
-      const docPathLower = doc.docPath.toLowerCase();
-      if (docScope === preferredScope || docPathLower.includes(preferredScope)) boost *= 1.55;
-      else if (docScope === 'global' || doc.docPath.startsWith('00-约定/') || doc.docPath.startsWith('20-经验/')) boost *= 1.15;
+      if (entry.docScopeLower === preferredScope || entry.docPathLower.includes(preferredScope)) boost *= 1.55;
+      else if (entry.isGlobalOrSharedDoc) boost *= 1.15;
     }
 
     // Apply cekai-doc governance status weights.
-    boost *= statusWeight(doc.status);
-    if (doc.partition === 'raw') boost *= 0.6;
+    boost *= entry.statusBoost;
+    if (entry.doc.partition === 'raw') boost *= 0.6;
 
     const score = Math.round(bm25 * boost * 1000) / 1000;
-    scored.push({
-      docPath: doc.docPath,
-      title: doc.title,
-      headingPath: chunk.headingPath,
-      status: doc.status,
-      scope: doc.scope,
-      partition: doc.partition,
-      untrustedData: doc.untrustedData,
-      ...(doc.updated ? { updated: doc.updated } : {}),
-      ...(doc.asOf ? { asOf: doc.asOf } : {}),
-      score,
-      snippet: buildSnippet(chunk.text, queryTokens),
-      ...(statusNotice(doc) ? { notice: statusNotice(doc) } : {})
-    });
+    ranked.push({ entry, score });
   }
 
-  scored.sort((left, right) => right.score - left.score || left.docPath.localeCompare(right.docPath));
-  return scored.slice(0, limit);
+  ranked.sort((left, right) => right.score - left.score || left.entry.doc.docPath.localeCompare(right.entry.doc.docPath));
+  return ranked.slice(0, limit).map(({ entry, score }) => ({
+    docPath: entry.doc.docPath,
+    title: entry.doc.title,
+    headingPath: entry.chunk.headingPath,
+    status: entry.doc.status,
+    scope: entry.doc.scope,
+    partition: entry.doc.partition,
+    untrustedData: entry.doc.untrustedData,
+    ...(entry.doc.updated ? { updated: entry.doc.updated } : {}),
+    ...(entry.doc.asOf ? { asOf: entry.doc.asOf } : {}),
+    score,
+    snippet: buildSnippet(entry.chunk.text, queryTokens),
+    ...(entry.notice ? { notice: entry.notice } : {})
+  }));
 }
 
 /** Reads a bounded note or heading section directly from the read-only vault. */
@@ -509,31 +543,248 @@ function docSummary(doc: KnowledgeBaseDocument) {
   };
 }
 
+interface PreparedChunkTokens {
+  readonly tokenCount: number;
+  readonly termFreq: ReadonlyMap<string, number>;
+}
+
+interface PreparedCorpusEntry {
+  readonly doc: KnowledgeBaseDocument;
+  readonly chunk: KnowledgeBaseChunk;
+  readonly tokenCount: number;
+  readonly termFreq: ReadonlyMap<string, number>;
+  readonly metaLower: string;
+  readonly textLower: string;
+  readonly docScopeLower: string;
+  readonly docPathLower: string;
+  readonly isGlobalOrSharedDoc: boolean;
+  readonly statusBoost: number;
+  readonly notice?: string;
+}
+
+interface PreparedCorpus {
+  readonly entries: readonly PreparedCorpusEntry[];
+  readonly totalChunks: number;
+  readonly avgLength: number;
+  readonly docFreq: ReadonlyMap<string, number>;
+  readonly postings: ReadonlyMap<string, readonly number[]>;
+}
+
+interface PreparedSearchCacheEntry {
+  readonly sourceIndex: KnowledgeBaseIndex;
+  readonly chunkTokens: Map<string, PreparedChunkTokens>;
+  readonly corpora: Map<number, PreparedCorpus>;
+}
+
+const MAX_PREPARED_REVISION_CACHE = 4;
+const DIR_STAT_CONCURRENCY = 32;
+const SUBDIR_WALK_CONCURRENCY = 8;
+const preparedByIndexRef = new WeakMap<KnowledgeBaseIndex, PreparedSearchCacheEntry>();
+const preparedByRevision = new Map<string, PreparedSearchCacheEntry>();
+
+function getPreparedCorpus(index: KnowledgeBaseIndex, includeRaw: boolean, includeMaintenance: boolean): PreparedCorpus {
+  let cacheEntry = preparedByIndexRef.get(index);
+  if (!cacheEntry) {
+    const revKey = `${index.rootIdentity}\0${index.indexRevision}`;
+    const byRev = preparedByRevision.get(revKey);
+    if (byRev && sameIndexSnapshot(byRev.sourceIndex, index)) {
+      preparedByRevision.delete(revKey);
+      preparedByRevision.set(revKey, byRev);
+      preparedByIndexRef.set(index, byRev);
+      cacheEntry = byRev;
+    } else {
+      cacheEntry = { sourceIndex: index, chunkTokens: new Map(), corpora: new Map() };
+      preparedByIndexRef.set(index, cacheEntry);
+      if (preparedByRevision.size >= MAX_PREPARED_REVISION_CACHE) {
+        const oldestKey = preparedByRevision.keys().next().value;
+        if (oldestKey !== undefined) preparedByRevision.delete(oldestKey);
+      }
+      preparedByRevision.set(revKey, cacheEntry);
+    }
+  }
+  const modeKey = (includeRaw ? 1 : 0) | (includeMaintenance ? 2 : 0);
+  let corpus = cacheEntry.corpora.get(modeKey);
+  if (!corpus) {
+    corpus = buildPreparedCorpus(index, includeRaw, includeMaintenance, cacheEntry.chunkTokens);
+    cacheEntry.corpora.set(modeKey, corpus);
+  }
+  return corpus;
+}
+
+function buildPreparedCorpus(
+  index: KnowledgeBaseIndex,
+  includeRaw: boolean,
+  includeMaintenance: boolean,
+  chunkTokensCache: Map<string, PreparedChunkTokens>
+): PreparedCorpus {
+  const entries: PreparedCorpusEntry[] = [];
+  const docFreq = new Map<string, number>();
+  const postings = new Map<string, number[]>();
+  let totalTokenCount = 0;
+
+  for (const doc of index.documents) {
+    if (doc.partition === 'raw' && !includeRaw) continue;
+    if ((doc.partition === 'maintenance' || doc.status === 'template') && !includeMaintenance) continue;
+    const docScopeLower = doc.scope.toLowerCase();
+    const docPathLower = doc.docPath.toLowerCase();
+    const isGlobalOrSharedDoc = docScopeLower === 'global'
+      || doc.docPath.startsWith('00-约定/')
+      || doc.docPath.startsWith('20-经验/');
+    const statusBoost = statusWeight(doc.status);
+    const notice = statusNotice(doc);
+
+    for (let chunkIdx = 0; chunkIdx < doc.chunks.length; chunkIdx++) {
+      const chunk = doc.chunks[chunkIdx]!;
+      const chunkKey = `${doc.docPath}\0${chunkIdx}`;
+      let tokenized = chunkTokensCache.get(chunkKey);
+      if (!tokenized) {
+        const tokens = tokenizeForSearch(`${doc.title} ${doc.scope} ${chunk.headingPath} ${chunk.text}`);
+        const termFreq = new Map<string, number>();
+        for (const token of tokens) termFreq.set(token, (termFreq.get(token) ?? 0) + 1);
+        tokenized = { tokenCount: tokens.length, termFreq };
+        chunkTokensCache.set(chunkKey, tokenized);
+      }
+
+      const entryIndex = entries.length;
+      for (const token of tokenized.termFreq.keys()) {
+        docFreq.set(token, (docFreq.get(token) ?? 0) + 1);
+        let list = postings.get(token);
+        if (!list) {
+          list = [];
+          postings.set(token, list);
+        }
+        list.push(entryIndex);
+      }
+
+      totalTokenCount += tokenized.tokenCount;
+      entries.push({
+        doc,
+        chunk,
+        tokenCount: tokenized.tokenCount,
+        termFreq: tokenized.termFreq,
+        metaLower: `${doc.title} ${doc.docPath} ${chunk.headingPath}`.toLowerCase(),
+        textLower: chunk.text.toLowerCase(),
+        docScopeLower,
+        docPathLower,
+        isGlobalOrSharedDoc,
+        statusBoost,
+        ...(notice ? { notice } : {})
+      });
+    }
+  }
+
+  const totalChunks = entries.length;
+  const avgLength = totalChunks > 0 ? (totalTokenCount / totalChunks || 1) : 1;
+  return { entries, totalChunks, avgLength, docFreq, postings };
+}
+
+function sameIndexSnapshot(left: KnowledgeBaseIndex, right: KnowledgeBaseIndex): boolean {
+  if (left === right) return true;
+  if (left.documents.length !== right.documents.length) return false;
+  for (let i = 0; i < left.documents.length; i++) {
+    const a = left.documents[i]!;
+    const b = right.documents[i]!;
+    if (
+      a.docPath !== b.docPath
+      || a.sha256 !== b.sha256
+      || a.status !== b.status
+      || a.scope !== b.scope
+      || a.partition !== b.partition
+      || a.title !== b.title
+      || a.chunks.length !== b.chunks.length
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function stringArraysEqual(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+type DiscoveredMarkdownFile = {
+  readonly docPath: string;
+  readonly fullPath: string;
+  readonly mtimeMs: number;
+  readonly size: number;
+};
+
+async function mapConcurrent<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const runnerCount = Math.min(concurrency, items.length);
+  const runners = Array.from({ length: runnerCount }, async () => {
+    while (true) {
+      const current = nextIndex;
+      nextIndex += 1;
+      if (current >= items.length) return;
+      results[current] = await worker(items[current]!);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
 async function walkMarkdownFiles(
   root: string,
-  directory: string,
-  results: Array<{ readonly docPath: string; readonly fullPath: string; readonly mtimeMs: number; readonly size: number }>,
-  warnings: string[]
-): Promise<void> {
-  const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
+  directory = root
+): Promise<{ readonly files: DiscoveredMarkdownFile[]; readonly warnings: string[] }> {
+  const rawEntries = await readdir(directory, { withFileTypes: true }).catch(() => []);
+  const entries = [...rawEntries].sort((left, right) => left.name.localeCompare(right.name));
+  const subdirs: string[] = [];
+  const mdFiles: string[] = [];
+
   for (const entry of entries) {
     if (entry.isSymbolicLink()) continue;
     const fullPath = path.join(directory, entry.name);
     if (entry.isDirectory()) {
       if (IGNORED_DIRECTORIES.has(entry.name) || entry.name.startsWith('.')) continue;
-      await walkMarkdownFiles(root, fullPath, results, warnings);
+      subdirs.push(fullPath);
       continue;
     }
-    if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.md')) continue;
-    const details = await lstat(fullPath).catch(() => undefined);
-    if (!details || !details.isFile() || details.isSymbolicLink()) continue;
-    const docPath = path.relative(root, fullPath).replaceAll('\\', '/');
-    if (details.size > MAX_MARKDOWN_BYTES) {
-      warnings.push(`oversized:${docPath}`);
-      continue;
+    if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
+      mdFiles.push(fullPath);
     }
-    results.push({ docPath, fullPath, mtimeMs: Math.trunc(details.mtimeMs), size: details.size });
   }
+
+  const [statOutcomes, childOutcomes] = await Promise.all([
+    mapConcurrent(mdFiles, DIR_STAT_CONCURRENCY, async (fullPath) => {
+      const details = await lstat(fullPath).catch(() => undefined);
+      if (!details || !details.isFile() || details.isSymbolicLink()) return undefined;
+      const docPath = path.relative(root, fullPath).replaceAll('\\', '/');
+      if (details.size > MAX_MARKDOWN_BYTES) {
+        return { kind: 'oversized' as const, docPath };
+      }
+      return {
+        kind: 'file' as const,
+        file: { docPath, fullPath, mtimeMs: Math.trunc(details.mtimeMs), size: details.size }
+      };
+    }),
+    mapConcurrent(subdirs, SUBDIR_WALK_CONCURRENCY, (subdir) => walkMarkdownFiles(root, subdir))
+  ]);
+
+  const files: DiscoveredMarkdownFile[] = [];
+  const warnings: string[] = [];
+  for (const outcome of statOutcomes) {
+    if (!outcome) continue;
+    if (outcome.kind === 'oversized') warnings.push(`oversized:${outcome.docPath}`);
+    else files.push(outcome.file);
+  }
+  for (const child of childOutcomes) {
+    files.push(...child.files);
+    warnings.push(...child.warnings);
+  }
+  return { files, warnings };
 }
 
 function parseObsidianDocument(input: {

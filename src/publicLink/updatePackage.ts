@@ -7,7 +7,6 @@ import { verifyPublicSourcePackage, type PublicSourceBuildIdentity } from './pac
 export const exactUpdateVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$/;
 const maxArchive = 2 * 1024 * 1024;
 const maxExpanded = 8 * 1024 * 1024;
-const sha = (value: Uint8Array) => createHash('sha256').update(value).digest('hex');
 
 /** User-invoked exact-version fetch only. No npm command, hooks, redirects or latest. */
 export async function readUpdatePackage(target: string, fetchPort: typeof fetch = fetch): Promise<Buffer> {
@@ -102,8 +101,6 @@ export async function retainUpdatePackage(root: string, store: string): Promise<
     return target;
   } finally { await rm(temporary, { recursive: true, force: true }); }
 }
-
-export const updateArchiveDigest = (bytes: Buffer): string => `sha256:${sha(bytes)}`;
 
 async function boundedRead(url: string, maximum: number, fetchPort: typeof fetch): Promise<Buffer> {
   const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), 30_000);

@@ -142,17 +142,6 @@ function normalize(value: string, os: PublicLinkOs): string {
 function samePath(left: string, right: string, os: PublicLinkOs): boolean { return normalize(left, os) === normalize(right, os); }
 function digest(value: string): string { return createHash('sha256').update(value).digest('hex'); }
 
-export async function listDirectChildRepositories(root: string, os = currentPublicLinkOs()): Promise<readonly PublicLinkValidatedWorkspace[]> {
-  const entries = await readdir(root, { withFileTypes: true });
-  const results: PublicLinkValidatedWorkspace[] = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    try { results.push(await validatePublicLinkWorkspace(path.join(root, entry.name), os)); }
-    catch { /* A folder without a valid repository is not exposed. */ }
-  }
-  return results.filter((item) => item.workspaceKind === 'git-root');
-}
-
 function systemPorts(): PublicLinkWorkspaceValidationPorts {
   return {
     async lstat(value) {

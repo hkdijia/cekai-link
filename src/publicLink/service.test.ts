@@ -24,7 +24,7 @@ async function fixture() {
     workspace: { replicaId: 'replica', projectId: 'project', workspaceId: 'workspace', rootIdentity: `sha256:${'a'.repeat(64)}`, rootDigest: 'root', canonicalRoot: root, os: 'macos', workspaceKind: 'folder' } });
   vi.spyOn(identity, 'verifyPublicSourcePackage').mockReturnValue({ packageArtifactId: `sha256:${'a'.repeat(64)}` } as ReturnType<typeof identity.verifyPublicSourcePackage>);
   vi.spyOn(identity, 'readPublicSourceRuntimeIdentity').mockReturnValue({ publicPackageArtifactId: `sha256:${'a'.repeat(64)}` } as ReturnType<typeof identity.readPublicSourceRuntimeIdentity>);
-  const manager: PublicLinkNativeService = { query: vi.fn(async () => 'absent'), install: vi.fn(async () => {}), start: vi.fn(async () => {}), stop: vi.fn(async () => {}), uninstall: vi.fn(async () => {}) };
+  const manager: PublicLinkNativeService = { query: vi.fn(async () => 'absent' as const), install: vi.fn(async () => {}), start: vi.fn(async () => {}), stop: vi.fn(async () => {}), uninstall: vi.fn(async () => {}) };
   const input = { configPath, runtimePath, packageRoot, native: () => manager, waitMs: 1 };
   return { root, configPath, runtimePath, manager, input };
 }
